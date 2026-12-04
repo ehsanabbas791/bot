@@ -11347,8 +11347,8 @@ async def menu_handler(update, context):
     if context.user_data.get("ichancy_step") == "username":
         base_username = text.strip()
 
-        if not base_username.endswith("@samer_robert"):
-            ichancy_username = f"{base_username}@samer_robert"
+        if not base_username.endswith("@La_Cassa"):
+            ichancy_username = f"{base_username}@La_Cassa"
         else:
             ichancy_username = base_username
 
@@ -12500,7 +12500,7 @@ async def menu_handler(update, context):
             "🧾 حساب Ichancy\n\n"
             "🧾 رجاءً أدخل اسم الحساب باللغة الإنكليزية\n\n"
             "✏️ أرسل اسم المستخدم المطلوب فقط\n"
-            "(بدون @samer_robert — سيضاف تلقائياً):",
+            "(بدون @La_Cassa — سيضاف تلقائياً):",
             reply_markup=cancel_keyboard()
         )
 
