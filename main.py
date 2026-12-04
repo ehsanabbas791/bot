@@ -1247,8 +1247,8 @@ def _spin_remaining_text(last_spin_at, cooldown_hours) -> Optional[str]:
     return f"{max(rem_m, 1)} دقيقة"
 
 
-CHANNEL_USERNAME = "@samer_robert"
-CHANNEL_LINK = "https://t.me/samer_robert"
+CHANNEL_USERNAME = "@la_casa123"
+CHANNEL_LINK = "https://t.me/la_casa123"
 
 # القنوات المطلوب الاشتراك بها لاستخدام البوت (قناة البوت فقط حالياً)
 REQUIRED_CHANNELS = [
