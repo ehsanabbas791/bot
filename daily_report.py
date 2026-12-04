@@ -248,9 +248,27 @@ def _estimate_bonus(group, credited) -> int:
 # ============================================================
 # تجميع بيانات التقرير
 # ============================================================
-def collect_report_data(day: date, end_cap_utc: datetime = None) -> dict:
-    s, e = day_window(day, end_cap_utc)
-    partial = end_cap_utc is not None and end_cap_utc < day_window(day)[1]
+def collect_report_data(day: date, end_cap_utc: datetime = None, start_day: date = None) -> dict:
+    """
+    start_day=None  → تقرير يوم واحد (السلوك الأصلي).
+    start_day=date  → تقرير مخصص لفترة [start_day .. day] بنفس القالب؛ نوافذ الأيام
+                      01:00→01:00 بتوقيت دمشق متتالية، ويُقصّ آخر يوم عند «الآن» إن لم يكتمل.
+    """
+    is_range = start_day is not None
+    if is_range:
+        if start_day > day:
+            raise ValueError("start_day after end day")
+        s = day_window(start_day)[0]
+        e = day_window(day, end_cap_utc)[1]
+        now_utc = _utcnow()
+        if e > now_utc:
+            e = now_utc
+        partial = e < day_window(day)[1]
+        span = (day - start_day).days + 1
+    else:
+        s, e = day_window(day, end_cap_utc)
+        partial = end_cap_utc is not None and end_cap_utc < day_window(day)[1]
+        span = 1
     a, b = _ts(s), _ts(e)
 
     with _db() as conn:
@@ -380,7 +398,10 @@ def collect_report_data(day: date, end_cap_utc: datetime = None) -> dict:
         pending_oldest = _parse_ts(pending_old[1]) if pending_old[1] else None
 
         # ---------- مقارنات: أمس + متوسط 8 أيام + رسم 7 أيام ----------
-        prev_s, prev_e = day_window(day - timedelta(days=1))
+        if is_range:
+            prev_s, prev_e = s - timedelta(days=span), s       # الفترة السابقة بنفس الطول
+        else:
+            prev_s, prev_e = day_window(day - timedelta(days=1))
         prev = _window_totals(conn, prev_s, prev_e)
 
         first_ts = conn.execute(
@@ -388,7 +409,10 @@ def collect_report_data(day: date, end_cap_utc: datetime = None) -> dict:
         ).fetchone()[0]
         first_dt = _parse_ts(first_ts) if first_ts else None
         avg_charge = avg_withdraw = None
-        if first_dt:
+        if is_range:
+            avg_charge = total_charge / span                   # متوسط يومي ضمن الفترة
+            avg_withdraw = total_withdraw / span
+        elif first_dt:
             vals = []
             for i in range(1, AVG_DAYS + 1):
                 ws, we = day_window(day - timedelta(days=i))
@@ -399,14 +423,22 @@ def collect_report_data(day: date, end_cap_utc: datetime = None) -> dict:
                 avg_withdraw = sum(v["withdraw"] for v in vals) / len(vals)
 
         series = []
-        for i in range(CHART_DAYS - 1, -1, -1):
-            d = day - timedelta(days=i)
-            if i == 0:
-                series.append((d.strftime("%m-%d"), total_charge, total_withdraw))
-            else:
+        if is_range:
+            for i in range(span):
+                d = start_day + timedelta(days=i)
                 ws, we = day_window(d)
-                t = _window_totals(conn, ws, we)
+                we = min(we, e)
+                t = _window_totals(conn, ws, we) if we > ws else {"charge": 0, "withdraw": 0}
                 series.append((d.strftime("%m-%d"), t["charge"], t["withdraw"]))
+        else:
+            for i in range(CHART_DAYS - 1, -1, -1):
+                d = day - timedelta(days=i)
+                if i == 0:
+                    series.append((d.strftime("%m-%d"), total_charge, total_withdraw))
+                else:
+                    ws, we = day_window(d)
+                    t = _window_totals(conn, ws, we)
+                    series.append((d.strftime("%m-%d"), t["charge"], t["withdraw"]))
 
         # ---------- مدخلات مطابقة Sham Cash ----------
         known_ids = {
@@ -419,6 +451,7 @@ def collect_report_data(day: date, end_cap_utc: datetime = None) -> dict:
 
     return {
         "day": day, "start_utc": s, "end_utc": e, "partial": partial,
+        "is_range": is_range, "start_day": start_day, "span": span,
         "charge": total_charge, "withdraw": total_withdraw,
         "prev": prev, "avg_charge": avg_charge, "avg_withdraw": avg_withdraw,
         "ratio": (total_charge / total_withdraw) if total_withdraw else None,
@@ -557,8 +590,9 @@ def _svg_series(series) -> str:
     mx = max([max(c, w) for _, c, w in series] + [1])
     n = len(series)
     step = 760.0 / n
-    bw = 27.6
+    bw = min(27.6, max(3.0, (step - 6) / 2.2))
     pair = bw * 2 + 4
+    label_every = max(1, -(-n // 12))                         # ≤ 12 تسمية محور
     out = ['<svg viewBox="0 0 760 230" class="chart" preserveAspectRatio="xMidYMid meet">']
     for i, (label, charge, withdraw) in enumerate(series):
         x0 = i * step + (step - pair) / 2
@@ -572,7 +606,8 @@ def _svg_series(series) -> str:
             f'<rect x="{x0 + bw + 4:.1f}" y="{200 - hw:.1f}" width="{bw}" height="{hw:.1f}" rx="3" fill="#ef4444">'
             f"<title>{label} — سحب: {_fmt(withdraw)}</title></rect>"
         )
-        out.append(f'<text x="{x0 + pair / 2:.1f}" y="220" text-anchor="middle" class="axis">{label}</text>')
+        if i % label_every == 0 or i == n - 1:
+            out.append(f'<text x="{x0 + pair / 2:.1f}" y="220" text-anchor="middle" class="axis">{label}</text>')
     out.append("</svg>")
     return "".join(out)
 
@@ -688,10 +723,12 @@ def render_html(data: dict, names: dict, sham) -> str:
     e_local = data["end_utc"] + _UTC_OFFSET
     prev, avg_c, avg_w = data["prev"], data["avg_charge"], data["avg_withdraw"]
 
+    is_range = bool(data.get("is_range"))
+
     def avg_txt(prev_v, avg_v):
-        a = f"أمس: {_fmt(prev_v)}"
+        a = ("الفترة السابقة: " if is_range else "أمس: ") + _fmt(prev_v)
         if avg_v is not None:
-            a += f" · متوسط {AVG_DAYS} يوم: {_fmt(avg_v)}"
+            a += f" · متوسط يومي: {_fmt(avg_v)}" if is_range else f" · متوسط {AVG_DAYS} يوم: {_fmt(avg_v)}"
         return a
 
     conv = (data["converted"] / data["new_users"] * 100) if data["new_users"] else 0.0
@@ -744,7 +781,7 @@ def render_html(data: dict, names: dict, sham) -> str:
     risk_parts = []
     if data["risky"]:
         risk_parts.append(
-            '<div class="alert">⚠️ مستخدمون أودعوا ثم سحبوا معظم المبلغ في نفس اليوم — قد يكون استغلالاً للبونص أو نشاطاً مشبوهاً.</div>'
+            f'<div class="alert">⚠️ مستخدمون أودعوا ثم سحبوا معظم المبلغ في نفس {"الفترة" if is_range else "اليوم"} — قد يكون استغلالاً للبونص أو نشاطاً مشبوهاً.</div>'
         )
         rr = "".join(
             f"<tr><td><code>{r['user_id']}</code></td><td>{_fmt(r['deposit'])}</td><td>{_fmt(r['withdraw'])}</td><td>{r['ratio']:.0f}%</td></tr>"
@@ -761,6 +798,17 @@ def render_html(data: dict, names: dict, sham) -> str:
         risk_parts.append('<div class="empty" style="color:#4ade80">لا توجد إشارات مخاطر ✅</div>')
 
     sub = f"من {s_local:%Y-%m-%d %H:%M} إلى {e_local:%Y-%m-%d %H:%M} (بتوقيت دمشق)"
+    if is_range:
+        sub += f" — {data['span']} يوم"
+        day_label = f"{data['start_day'].isoformat()} → {day.isoformat()}"
+        h1_text = "📊 التقرير المخصص"
+        hourly_h2 = "⏰ توزيع عمليات الشحن على ساعات اليوم (مجمّع للفترة)"
+        series_h2 = "📈 يومياً خلال الفترة — شحن مقابل سحب"
+    else:
+        day_label = day.isoformat()
+        h1_text = "📊 التقرير اليومي"
+        hourly_h2 = "⏰ توزيع عمليات الشحن على ساعات اليوم"
+        series_h2 = f"📈 آخر {CHART_DAYS} أيام — شحن مقابل سحب"
     if data["partial"]:
         sub += " — تقرير جزئي حتى اللحظة"
     now_local = datetime.now(timezone.utc).astimezone(SYRIA_TZ)
@@ -768,12 +816,12 @@ def render_html(data: dict, names: dict, sham) -> str:
     return (
         '<!DOCTYPE html>\n<html lang="ar" dir="rtl"><head><meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
-        f"<title>تقرير {day.isoformat()}</title><style>\n{_CSS}</style></head>\n"
+        f"<title>تقرير {day_label}</title><style>\n{_CSS}</style></head>\n"
         '<body><div class="wrap">\n'
-        f"  <h1>📊 التقرير اليومي</h1>\n  <div class=\"sub\">{sub}</div>\n\n"
+        f"  <h1>{h1_text}</h1>\n  <div class=\"sub\">{sub}</div>\n\n"
         f'  <div class="cards">{cards}</div>\n\n'
-        f"  <h2>⏰ توزيع عمليات الشحن على ساعات اليوم</h2>\n  {_svg_hourly(data['hourly'])}\n\n"
-        f"  <h2>📈 آخر {CHART_DAYS} أيام — شحن مقابل سحب</h2>\n"
+        f"  <h2>{hourly_h2}</h2>\n  {_svg_hourly(data['hourly'])}\n\n"
+        f"  <h2>{series_h2}</h2>\n"
         '  <div class="legend"><span><i style="background:#22c55e"></i>شحن</span>'
         '<span><i style="background:#ef4444"></i>سحب</span></div>'
         f"{_svg_series(data['series'])}\n\n"
@@ -805,10 +853,15 @@ def render_summary(data: dict, sham) -> str:
     est = "~" if data["bonus_estimated"] else ""
     ch = data["charge"] or 0
     bshare = (data["bonus_total"] / ch * 100) if ch else 0.0
-    title = "تقرير جزئي" if data["partial"] else "التقرير اليومي"
+    if data.get("is_range"):
+        title = "التقرير المخصص" + (" (جزئي)" if data["partial"] else "")
+        head_day = f"{data['start_day'].isoformat()} → {data['day'].isoformat()} ({data['span']} يوم)"
+    else:
+        title = "تقرير جزئي" if data["partial"] else "التقرير اليومي"
+        head_day = data["day"].isoformat()
 
     lines = [
-        f"📊 <b>{title} — {data['day'].isoformat()}</b>",
+        f"📊 <b>{title} — {head_day}</b>",
         "",
         f"💰 الشحن: <b>{_fmt(data['charge'])}</b>{arrow(data['charge'], prev['charge'])}",
         f"💸 السحب: <b>{_fmt(data['withdraw'])}</b>{arrow(data['withdraw'], prev['withdraw'], invert=True)}",
@@ -826,16 +879,19 @@ def render_summary(data: dict, sham) -> str:
 # ============================================================
 # التوليد والإرسال
 # ============================================================
-async def generate_report(bot, day: date, end_cap_utc: datetime = None):
-    data = await asyncio.to_thread(collect_report_data, day, end_cap_utc)
+async def generate_report(bot, day: date, end_cap_utc: datetime = None, start_day: date = None):
+    data = await asyncio.to_thread(collect_report_data, day, end_cap_utc, start_day)
     names = await _resolve_names(bot, [t["user_id"] for t in data["top"]])
     sham = await _sham_section(data)
-    return render_html(data, names, sham), render_summary(data, sham), f"report_{day.isoformat()}.html"
+    fname = (f"report_{start_day.isoformat()}_{day.isoformat()}.html" if start_day
+             else f"report_{day.isoformat()}.html")
+    return render_html(data, names, sham), render_summary(data, sham), fname
 
 
-async def send_report(bot, targets, day: date, end_cap_utc: datetime = None) -> list:
-    """يولّد التقرير ويرسله لكل chat في targets. يرجع قائمة الوجهات التي نجح الإرسال إليها."""
-    doc, summary, fname = await generate_report(bot, day, end_cap_utc)
+async def send_report(bot, targets, day: date, end_cap_utc: datetime = None, start_day: date = None) -> list:
+    """يولّد التقرير ويرسله لكل chat في targets. يرجع قائمة الوجهات التي نجح الإرسال إليها.
+    start_day اختياري: إذا مُرّر يُولَّد تقرير مخصص واحد للفترة [start_day .. day] بنفس القالب."""
+    doc, summary, fname = await generate_report(bot, day, end_cap_utc, start_day)
     ok = []
     for chat_id in targets:
         try:

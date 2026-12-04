@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -65,6 +66,55 @@ CURRENCY_CONVERSION_RATE = int(
 # هل API يعيد المبالغ بالعملة القديمة؟
 # True = نعم، سيتم تحويلها إلى العملة الجديدة داخل البوت.
 API_AMOUNT_IS_OLD_CURRENCY = False
+
+
+# ------------------------------------------------------------------
+# حسابات التحقق (تتغيّر من لوحة الأدمن بدون إعادة تشغيل)
+# ------------------------------------------------------------------
+def _runtime_setting(key: str) -> str:
+    """قيمة من جدول settings. فاضية عند أي فشل (فنرجع لمتغيرات البيئة)."""
+    try:
+        from database import _db
+        with _db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return str(row[0]).strip() if row and row[0] else ""
+    except Exception:
+        return ""
+
+
+def syriatel_accounts() -> list[str]:
+    """
+    حسابات Syriatel اللي بنبحث فيها عن العملية:
+    الأكواد المعروضة للزبائن (إدارة أكواد Syriatel بلوحة الأدمن) + SYRIATEL_GSM من البيئة.
+    """
+    out: list[str] = []
+    for raw in _runtime_setting("syriatel_codes").split(","):
+        code = re.sub(r"\D", "", raw)
+        if code and code not in out:
+            out.append(code)
+    if SYRIATEL_GSM and SYRIATEL_GSM not in out:
+        out.append(SYRIATEL_GSM)
+    return out
+
+
+def shamcash_address() -> str:
+    """
+    عنوان شام كاش اللي بنتحقق من الإيداعات عليه: الكود المعروض للزبائن إذا انغيّر من لوحة الأدمن،
+    وإلا SHAM_CASH_ADDRESS من البيئة.
+    """
+    return _runtime_setting("sham_deposit_code") or SHAM_CASH_ADDRESS
+
+
+def shamcash_owner_name() -> str:
+    """
+    اسم صاحب حساب شام كاش الفعّال (للحماية من استخدام رقم عملية سحب كإيداع).
+    - حساب البيئة (SHAM_CASH_ADDRESS): SHAM_CASH_OWNER_NAME من البيئة.
+    - حساب انغيّر من لوحة الأدمن: الاسم المخزّن معه (فاضي إذا ما انضبط).
+    """
+    address = shamcash_address()
+    if SHAM_CASH_ADDRESS and address.lower() == SHAM_CASH_ADDRESS.lower():
+        return SHAM_CASH_OWNER_NAME
+    return _runtime_setting("sham_owner_name")
 
 
 def api_amount_to_bot_amount(amount: int) -> int:
@@ -299,6 +349,7 @@ def _amounts_equal(actual: Union[int, Decimal], expected: Any) -> bool:
 
 def _normalize_syriatel_transaction(
     data: dict[str, Any],
+    fallback_account: str = "",
 ) -> Optional[VerifiedPayment]:
     payload = data.get("data") or {}
 
@@ -323,6 +374,7 @@ def _normalize_syriatel_transaction(
         account=str(
             account.get("gsm")
             or account.get("cash_code")
+            or fallback_account
             or SYRIATEL_GSM
         ),
         sender_account=str(tx.get("from") or "").strip(),
@@ -358,7 +410,7 @@ def _normalize_shamcash_transaction(
         account=str(
             tx.get("account")
             or account.get("account_address")
-            or SHAM_CASH_ADDRESS
+            or shamcash_address()
         ),
         raw=payload,
     )
@@ -380,25 +432,46 @@ def find_syriatel_transaction(
     if not (transaction_id.isascii() and transaction_id.isdigit()) or not 3 <= len(transaction_id) <= 30:
         raise ValueError("رقم عملية Syriatel Cash غير صالح.")
 
-    if not SYRIATEL_GSM:
+    accounts = syriatel_accounts()
+    if not accounts:
         raise PaymentAPIError(
-            "SYRIATEL_GSM غير مضبوط في متغيرات البيئة."
+            "ما في أي حساب Syriatel مضبوط (SYRIATEL_GSM أو أكواد لوحة الأدمن)."
         )
 
     if period not in {"7", "30", "all"}:
         raise ValueError("period يجب أن يكون 7 أو 30 أو all.")
 
-    data = _get(
-        "syriatel",
-        "find_tx",
-        {
-            "tx": transaction_id,
-            "gsm": SYRIATEL_GSM,
-            "period": period,
-        },
-    )
+    # نبحث بكل الحسابات المعروضة: الزبون ممكن يكون حوّل على أي كود منها.
+    # فشل حساب واحد (مثلاً غير مربوط) ما بيوقف البحث بالباقي.
+    responded = False
+    first_error: Optional[PaymentAPIError] = None
 
-    return _normalize_syriatel_transaction(data)
+    for gsm in accounts:
+        try:
+            data = _get(
+                "syriatel",
+                "find_tx",
+                {
+                    "tx": transaction_id,
+                    "gsm": gsm,
+                    "period": period,
+                },
+            )
+        except PaymentAPIError as exc:
+            _log.warning("syriatel find_tx failed for account %s: %s", gsm, exc)
+            if first_error is None:
+                first_error = exc
+            continue
+
+        responded = True
+        payment = _normalize_syriatel_transaction(data, fallback_account=gsm)
+        if payment is not None:
+            return payment
+
+    if not responded and first_error is not None:
+        raise first_error
+
+    return None
 
 
 def find_shamcash_transaction(
@@ -412,9 +485,10 @@ def find_shamcash_transaction(
     if not (transaction_id.isascii() and transaction_id.isdigit()) or not 3 <= len(transaction_id) <= 30:
         raise ValueError("رقم عملية ShamCash غير صالح.")
 
-    if not SHAM_CASH_ADDRESS:
+    address = shamcash_address()
+    if not address:
         raise PaymentAPIError(
-            "SHAM_CASH_ADDRESS غير مضبوط في متغيرات البيئة."
+            "عنوان شام كاش غير مضبوط (SHAM_CASH_ADDRESS أو كود لوحة الأدمن)."
         )
 
     data = _get(
@@ -422,7 +496,7 @@ def find_shamcash_transaction(
         "find_tx",
         {
             "tx": transaction_id,
-            "account_address": SHAM_CASH_ADDRESS,
+            "account_address": address,
         },
     )
 
@@ -463,7 +537,7 @@ def _is_outgoing_from_our_account(method_normalized: str, payment: VerifiedPayme
             return False
 
         account = (payment.raw or {}).get("account") or {}
-        ours = {SYRIATEL_GSM, str(account.get("gsm") or ""), str(account.get("cash_code") or "")}
+        ours = {*syriatel_accounts(), str(account.get("gsm") or ""), str(account.get("cash_code") or "")}
 
         sender_digits = _digits(sender)
         for mine in ours:
@@ -478,8 +552,9 @@ def _is_outgoing_from_our_account(method_normalized: str, payment: VerifiedPayme
                 return True
         return False
 
-    if SHAM_CASH_OWNER_NAME:
-        return _same_name(payment.sender, SHAM_CASH_OWNER_NAME)
+    owner = shamcash_owner_name()
+    if owner:
+        return _same_name(payment.sender, owner)
 
     return False
 
@@ -513,9 +588,9 @@ def verify_payment(
             "shamcash",
             "sham_cash",
         }:
-            if not SHAM_CASH_OWNER_NAME and not ALLOW_SHAMCASH_WITHOUT_OWNER_NAME:
+            if not shamcash_owner_name() and not ALLOW_SHAMCASH_WITHOUT_OWNER_NAME:
                 _log.error(
-                    "ShamCash verification refused: SHAM_CASH_OWNER_NAME is not set."
+                    "ShamCash verification refused: owner name is not set for the active account."
                 )
                 return (
                     False,

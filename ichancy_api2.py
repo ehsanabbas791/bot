@@ -8,9 +8,9 @@ from threading import Lock
 # إعدادات الـ API
 # =============================
 BASE_URL = "https://agents.ichancy300.com/global/api/UserApi"  # ضع الدومين هنا
-AGENT_EMAIL = "Lacassa-bot1@agent.nsp"                      # إيميل الأيجنت
-AGENT_PASSWORD = "Lacassa@@988"                # باسورد الأيجنت
-AGENT_ID = "2870720"                            # ID الأيجنت
+AGENT_EMAIL = "SsamerBot@gmail.com"                      # إيميل الأيجنت
+AGENT_PASSWORD = "Aa000000@"                # باسورد الأيجنت
+AGENT_ID = "2886835"                            # ID الأيجنت
 CURRENCY = "NPS"
 last_register_error = ""  # آخر سبب فشل لإنشاء لاعب (يقرأه البوت)
 

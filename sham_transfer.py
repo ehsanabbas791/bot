@@ -43,9 +43,15 @@ from payment_api import (
     SHAM_CASH_ADDRESS,
     PaymentAPIError,
     _get,
+    shamcash_address,
 )
 
 _log = logging.getLogger("sham_transfer")
+
+
+def active_address() -> str:
+    """حساب شام كاش الفعّال: اللي انضبط من لوحة الأدمن (بدون إعادة تشغيل)، وإلا SHAM_CASH_ADDRESS."""
+    return shamcash_address()
 
 # =========================================================
 # إعدادات
@@ -256,7 +262,8 @@ def validate_address(address: str) -> str:
             hint = " (يحتوي رموزاً غير الحروف الإنجليزية والأرقام)"
         raise ValueError("عنوان الحساب غير صالح. أرسل عنوان شام كاش كاملاً (أحرف وأرقام فقط، بدون فراغات)." + hint)
 
-    if SHAM_CASH_ADDRESS and address.lower() == SHAM_CASH_ADDRESS.lower():
+    own = {a.lower() for a in (active_address(), SHAM_CASH_ADDRESS) if a}
+    if address.lower() in own:
         raise ValueError("لا يمكن التحويل إلى حساب البوت نفسه.")
 
     return address
@@ -295,8 +302,8 @@ def set_enabled(enabled: bool) -> None:
     if enabled:
         if not has_pin():
             raise ValueError("اضبط رمز التحويل (PIN) أولاً.")
-        if not API_KEY or not SHAM_CASH_ADDRESS:
-            raise ValueError("إعدادات API غير مكتملة (API_SYRIA_KEY / SHAM_CASH_ADDRESS).")
+        if not API_KEY or not active_address():
+            raise ValueError("إعدادات API غير مكتملة (API_SYRIA_KEY / عنوان شام كاش).")
 
     _set_setting("sham_transfer_enabled", "1" if enabled else "0")
 
@@ -785,7 +792,7 @@ class TransferResult:
 
 
 def _api_ready() -> bool:
-    return bool(API_KEY and SHAM_CASH_ADDRESS)
+    return bool(API_KEY and active_address())
 
 
 def _pick_message(value) -> str:
@@ -833,7 +840,7 @@ def execute_transfer(to_address: str, currency: str, amount: Decimal, note: str)
         return TransferResult("failed", "إعدادات API غير مكتملة.")
 
     data = {
-        "account_address": SHAM_CASH_ADDRESS,
+        "account_address": active_address(),
         "receive_key": to_address,
         "amount": amount_api_string(amount, currency),
         "currency": currency,
@@ -922,7 +929,7 @@ def fetch_balances() -> dict:
     if not _api_ready():
         raise PaymentAPIError("إعدادات API غير مكتملة.")
 
-    data = _get("shamcash", "balance", {"account_address": SHAM_CASH_ADDRESS})
+    data = _get("shamcash", "balance", {"account_address": active_address()})
     items = (data.get("data") or {}).get("balances") or []
 
     balances = {}
@@ -946,21 +953,37 @@ def find_outgoing_by_ref(ref: str, currency: str, amount: Decimal) -> Optional[d
     if not _api_ready():
         raise PaymentAPIError("إعدادات API غير مكتملة.")
 
-    data = _get("shamcash", "outgoing_logs", {"account_address": SHAM_CASH_ADDRESS})
-    items = (data.get("data") or {}).get("items") or []
+    # نبحث بالحساب الفعّال ثم بحساب البيئة: ممكن التحويل انبعت من الحساب القديم قبل ما ينغيّر
+    accounts = [a for a in dict.fromkeys([active_address(), SHAM_CASH_ADDRESS]) if a]
+    answered = False
+    last_error: Optional[Exception] = None
 
-    for item in items:
-
-        if ref.lower() not in str(item.get("note") or "").lower():
-            continue
+    for account in accounts:
 
         try:
-            same_amount = Decimal(str(item.get("amount"))) == Decimal(amount)
-        except InvalidOperation:
+            data = _get("shamcash", "outgoing_logs", {"account_address": account})
+        except PaymentAPIError as exc:
+            last_error = exc
             continue
 
-        if same_amount and str(item.get("currency") or "").upper() == currency:
-            return item
+        answered = True
+        items = (data.get("data") or {}).get("items") or []
+
+        for item in items:
+
+            if ref.lower() not in str(item.get("note") or "").lower():
+                continue
+
+            try:
+                same_amount = Decimal(str(item.get("amount"))) == Decimal(amount)
+            except InvalidOperation:
+                continue
+
+            if same_amount and str(item.get("currency") or "").upper() == currency:
+                return item
+
+    if not answered and last_error is not None:
+        raise last_error
 
     return None
 
