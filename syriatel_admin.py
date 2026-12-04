@@ -23,7 +23,7 @@ from payment_api import API_KEY, BASE_URL, REQUEST_TIMEOUT
 
 _log = logging.getLogger("syriatel_admin")
 
-DEFAULT_CODES = ["17397943"]
+DEFAULT_CODES = ["10658195"]
 _SETTING_KEY = "syriatel_codes"
 TRANSFER_TIMEOUT = (10, 45)          # (اتصال، قراءة) بالثواني
 _transfer_lock = threading.Lock()
