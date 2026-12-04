@@ -1,7 +1,7 @@
 from telegram import BotCommand
 from telegram.error import RetryAfter, Forbidden, BadRequest, TelegramError
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, CallbackQueryHandler, ApplicationHandlerStop
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, CallbackQueryHandler, ApplicationHandlerStop, TypeHandler
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo, Update
 from database import (
     get_user, update_balance, create_recharge, create_withdraw,delete_user,
     update_ichancy_account, update_user_agreed, get_user_balance,get_welcome_bonus_config,
@@ -35,6 +35,12 @@ from database import (
     record_cashback_payout, get_cashback_percent, set_cashback_percent,
     get_users_with_ichancy, get_recent_cashback_payouts,
     get_shamcash_usd_rate, set_shamcash_usd_rate,
+    get_sptoday_auto_enabled, set_sptoday_auto_enabled,
+    get_sptoday_side, set_sptoday_side,
+    get_sptoday_targets, set_sptoday_targets,
+    get_sptoday_interval_minutes, set_sptoday_interval_minutes,
+    get_sptoday_last_sync, set_sptoday_last_sync,
+    get_sptoday_last_rate, set_sptoday_last_rate,
     create_pending_recharge_once, get_pending_recharge,
     approve_pending_recharge, reject_pending_recharge,
     has_approved_recharge, try_claim_spin, SPIN_MIN_COOLDOWN_HOURS,
@@ -81,6 +87,7 @@ import time
 import math
 import logging
 import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 import re
 from decimal import Decimal, ROUND_DOWN
@@ -93,6 +100,9 @@ import sham_payout
 import syriatel_admin as sy_admin
 import sham_report_provider
 import referral_burn
+from database import get_sy_manual_codes, set_sy_manual_codes, get_sy_manual_mode, set_sy_manual_mode
+from database import get_sh_manual_codes, set_sh_manual_codes, get_sh_manual_mode, set_sh_manual_mode
+from database import get_welcome_recharge_config, set_welcome_recharge_config, set_welcome_bonus_mode, get_welcome_recharge_offer
 from database import log_bonus_event, user_exists, get_user_overview, zero_user_balance, approve_withdraw_manual, reject_withdraw, get_user_referral_plan, set_user_referral_plan_once, admin_set_user_referral_plan, get_withdraw_fee_percent, calc_withdraw_fee, set_global_withdraw_fee_percent, set_user_withdraw_fee_percent, get_global_withdraw_fee_percent, get_user_withdraw_fee_override, count_withdraw_fee_overrides, user_exists as _user_exists_fee
 from html import escape as _esc_html
 from ichancy_api2 import (
@@ -105,7 +115,7 @@ from payment_api import verify_payment
 # الإعدادات الأساسية
 # ============================
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ADMIN_IDS = [399342811,9080323424]  # ← حط IDs الأدمنية هون
+ADMIN_IDS = [1062895844]  # ← حط IDs الأدمنية هون
 
 # ============================
 # 📊 قناة التقارير (التقرير اليومي 01:00 بتوقيت دمشق)
@@ -188,6 +198,403 @@ WITHDRAW_ALERT_THRESHOLD = 20000
 # أعلى سعر صرف مقبول للدولار/USDT بالليرة الجديدة (يمنع إدخال رقم بحجم العملة القديمة مثل 13500 بالخطأ)
 MAX_RATE_NEW_SYP = 1000
 
+# ============================
+# 💱 SP-Today: سعر الدولار التلقائي
+# ============================
+# API رسمي: https://api-v2.sp-today.com/api/v1
+# المفتاح من متغير البيئة SPT_TODAY_API_KEY (أو SP_TODAY_API_KEY).
+# الأسعار تُرجع بالليرة القديمة → نقسم على 100 لليرة الجديدة المستخدمة بالبوت.
+
+SPTODAY_API_BASE = "https://api-v2.sp-today.com/api/v1"
+SPTODAY_OLD_TO_NEW = 100  # 15700 قديمة = 157 جديدة
+
+
+def _sptoday_api_key() -> str:
+    return (
+        os.getenv("SPT_TODAY_API_KEY")
+        or os.getenv("SP_TODAY_API_KEY")
+        or os.getenv("SPTODAY_API_KEY")
+        or ""
+    ).strip()
+
+
+def _sptoday_fetch_usd_damascus() -> dict:
+    """
+    يجلب buy/sell لدمشق بالليرة *القديمة* من /currency/usd.
+    يرجع {"buy": int, "sell": int, "updated_at": str|None} أو يرمي Exception.
+    """
+    api_key = _sptoday_api_key()
+    if not api_key:
+        raise RuntimeError("مفتاح SP-Today غير مضبوط (SPT_TODAY_API_KEY)")
+
+    url = f"{SPTODAY_API_BASE}/currency/usd?lang=ar&city=damascus"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "X-API-Key": api_key,
+            "Accept": "application/json",
+            "User-Agent": "LaCasaBot/1.0",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        payload = json.loads(resp.read().decode("utf-8", "replace"))
+
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        err = (payload or {}).get("error") if isinstance(payload, dict) else None
+        msg = err.get("message") if isinstance(err, dict) else "استجابة غير صالحة من SP-Today"
+        raise RuntimeError(msg)
+
+    data = payload.get("data") or {}
+    currency = data.get("currency") or data
+    cities = (currency.get("cities") or {}) if isinstance(currency, dict) else {}
+    dam = cities.get("damascus") or {}
+    buy, sell = dam.get("buy"), dam.get("sell")
+    if buy is None or sell is None:
+        # fallback: /overview
+        url2 = f"{SPTODAY_API_BASE}/overview?lang=ar"
+        req2 = urllib.request.Request(
+            url2,
+            headers={
+                "X-API-Key": api_key,
+                "Accept": "application/json",
+                "User-Agent": "LaCasaBot/1.0",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req2, timeout=20) as resp2:
+            payload2 = json.loads(resp2.read().decode("utf-8", "replace"))
+        rates = ((payload2.get("data") or {}).get("rates") or [])
+        for r in rates:
+            if str(r.get("code") or "").upper() == "USD":
+                dam = (r.get("cities") or {}).get("damascus") or {}
+                buy, sell = dam.get("buy"), dam.get("sell")
+                break
+    if buy is None or sell is None:
+        raise RuntimeError("تعذّر قراءة سعر USD/دمشق من SP-Today")
+
+    return {
+        "buy": int(buy),
+        "sell": int(sell),
+        "updated_at": (currency.get("updated_at") if isinstance(currency, dict) else None),
+    }
+
+
+def _sptoday_pick_new_rate(side: str, buy_old: int, sell_old: int) -> int:
+    """يحوّل سعر الليرة القديمة → ليرة جديدة (تقريب لأقرب عدد صحيح)."""
+    if side == "buy":
+        old = buy_old
+    elif side == "mid":
+        old = (buy_old + sell_old) / 2.0
+    else:
+        old = sell_old
+    new = int(round(float(old) / float(SPTODAY_OLD_TO_NEW)))
+    if new <= 0:
+        raise RuntimeError(f"سعر غير منطقي بعد التحويل: {old} → {new}")
+    if new > MAX_RATE_NEW_SYP:
+        raise RuntimeError(
+            f"السعر {new} تجاوز الحد الآمن ({MAX_RATE_NEW_SYP}). "
+            "راجع SPTODAY_OLD_TO_NEW أو ألغِ التحديث التلقائي."
+        )
+    return new
+
+
+def sync_usd_rate_from_sptoday(force: bool = False) -> dict:
+    """
+    يجلب السعر ويحدّث قاعدة البيانات حسب الإعدادات.
+    يرجع dict: ok, rate, buy_old, sell_old, side, targets, changed, error...
+    """
+    if not force and not get_sptoday_auto_enabled():
+        return {"ok": False, "error": "التحديث التلقائي متوقف", "skipped": True}
+
+    side = get_sptoday_side()
+    targets = get_sptoday_targets()
+
+    try:
+        raw = _sptoday_fetch_usd_damascus()
+        rate = _sptoday_pick_new_rate(side, raw["buy"], raw["sell"])
+    except Exception as e:
+        logging.getLogger("sptoday").exception("SP-Today fetch failed")
+        return {"ok": False, "error": str(e)}
+
+    old_sham = get_shamcash_usd_rate()
+    old_usdt = get_usdt_rate()
+    changed = False
+
+    if targets in ("both", "sham") and old_sham != rate:
+        set_shamcash_usd_rate(rate)
+        changed = True
+    if targets in ("both", "usdt") and old_usdt != rate:
+        set_usdt_rate(rate)
+        changed = True
+
+    set_sptoday_last_rate(rate)
+    set_sptoday_last_sync(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"))
+
+    return {
+        "ok": True,
+        "rate": rate,
+        "buy_old": raw["buy"],
+        "sell_old": raw["sell"],
+        "side": side,
+        "targets": targets,
+        "changed": changed,
+        "old_sham": old_sham,
+        "old_usdt": old_usdt,
+        "updated_at": raw.get("updated_at"),
+    }
+
+
+def _sptoday_alert_text(result, source="تلقائي"):
+    return (
+        f"💱 تحديث سعر الدولار من SP-Today ({source})\n\n"
+        f"📌 الجانب: {result.get('side')}\n"
+        f"💵 السعر: {result.get('rate', 0):,} ل.س (جديدة)\n"
+        f"📊 المصدر (قديمة): شراء {result.get('buy_old', 0):,} / مبيع {result.get('sell_old', 0):,}\n"
+        f"🎯 طُبّق على: {result.get('targets')}\n"
+        f"• Sham: {result.get('old_sham', 0):,} ← {get_shamcash_usd_rate():,}\n"
+        f"• USDT: {result.get('old_usdt', 0):,} ← {get_usdt_rate():,}"
+    )
+
+
+async def _notify_sptoday_rate(bot, result, source="تلقائي"):
+    """
+    يرسل تنبيه تغيّر السعر لقناة التنبيهات أولاً (ALERTS_CHANNEL_ID).
+    يرجع True إذا وصلت لقناة التنبيهات تحديداً.
+    """
+    text = _sptoday_alert_text(result, source=source)
+    # 1) قناة التنبيهات مباشرة
+    if ALERTS_CHANNEL_ID:
+        try:
+            await bot.send_message(ALERTS_CHANNEL_ID, text)
+            return True
+        except Exception:
+            logging.getLogger("sptoday").exception("alert channel send failed for SP-Today rate")
+    # 2) مسار التنبيهات العام (قناة أخرى أو خاص الأدمن كاحتياطي)
+    try:
+        await send_alert(bot, text)
+    except Exception:
+        logging.getLogger("sptoday").exception("send_alert failed for SP-Today rate")
+    return False
+
+
+SPTODAY_RETRY_AFTER_FAIL_SECONDS = 15 * 60   # بعد فشل المزامنة: إعادة المحاولة بعد 15 دقيقة كحد أقصى
+
+
+def _sptoday_parse_last_sync(value):
+    """"2026-11-01 10:00:00 UTC" ← datetime (UTC)، أو None إذا غير متاحة/غير صالحة."""
+    try:
+        return datetime.strptime(str(value).replace("UTC", "").strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sptoday_is_due(last_sync_value, interval_min, now=None):
+    """هل مضى فاصل التحديث منذ آخر مزامنة ناجحة؟ (بدون مزامنة سابقة → نعم)."""
+    last = _sptoday_parse_last_sync(last_sync_value)
+    if last is None:
+        return True
+    now = now or datetime.now(timezone.utc)
+    return (now - last).total_seconds() >= max(1, int(interval_min)) * 60
+
+
+async def sptoday_rate_loop(application):
+    """
+    حلقة خلفية: تحديث سعر الدولار من SP-Today حسب الفاصل المضبوط.
+    تفحص كل دقيقة (قراءة إعدادات فقط، بدون طلب API) ولا تستدعي الـAPI إلا إذا مضى الفاصل
+    منذ آخر مزامنة ناجحة — فإعادة تشغيل البوت لا تصرف طلباً، وتغيير الفاصل يسري فوراً.
+    """
+    await asyncio.sleep(25)  # مهلة بعد الإقلاع
+    log = logging.getLogger("sptoday")
+    retry_not_before = 0.0
+    while True:
+        try:
+            if get_sptoday_auto_enabled() and _sptoday_api_key() and time.time() >= retry_not_before:
+                interval_min = int(get_sptoday_interval_minutes() or 60)
+                if _sptoday_is_due(get_sptoday_last_sync(), interval_min):
+                    result = await asyncio.to_thread(sync_usd_rate_from_sptoday, False)
+                    if result.get("ok") and result.get("changed"):
+                        try:
+                            await _notify_sptoday_rate(application.bot, result, source="تلقائي")
+                        except Exception:
+                            log.exception("notify rate change failed")
+                    elif not result.get("ok") and not result.get("skipped"):
+                        log.warning("SP-Today sync failed: %s", result.get("error"))
+                        # لا نضرب الـAPI كل دقيقة عند الفشل
+                        retry_not_before = time.time() + min(interval_min * 60, SPTODAY_RETRY_AFTER_FAIL_SECONDS)
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("sptoday_rate_loop error")
+            await asyncio.sleep(300)
+
+
+_SPTODAY_SIDE_LABELS = {"buy": "شراء", "sell": "مبيع", "mid": "متوسط"}
+_SPTODAY_TARGET_LABELS = {"both": "Sham + USDT", "sham": "Sham فقط", "usdt": "USDT فقط"}
+
+
+def _sptoday_fmt_interval(minutes):
+    try:
+        m = int(minutes)
+    except (TypeError, ValueError):
+        return f"{minutes} دقيقة"
+    return f"{m // 60} ساعة" if m >= 60 and m % 60 == 0 else f"{m} دقيقة"
+
+
+def _sptoday_menu_content():
+    enabled = get_sptoday_auto_enabled()
+    side = get_sptoday_side()
+    targets = get_sptoday_targets()
+    interval = get_sptoday_interval_minutes()
+    last_sync = get_sptoday_last_sync() or "—"
+    last_rate = get_sptoday_last_rate()
+    has_key = bool(_sptoday_api_key())
+    last_rate_txt = f"{last_rate:,} ل.س" if last_rate else "—"
+    alerts_txt = f"✅ {ALERTS_CHANNEL_ID}" if ALERTS_CHANNEL_ID else "❌ غير مضبوط (ALERTS_CHANNEL_ID)"
+    text = (
+        "💱 سعر الدولار من SP-Today\n\n"
+        f"الحالة: {'✅ مفعّل' if enabled else '⛔ متوقف'}\n"
+        f"المفتاح: {'✅ مضبوط (env)' if has_key else '❌ غير مضبوط — ضع SPT_TODAY_API_KEY'}\n"
+        f"قناة التنبيهات: {alerts_txt}\n"
+        f"الجانب: {_SPTODAY_SIDE_LABELS.get(side, side)}\n"
+        f"يُحدَّث: {_SPTODAY_TARGET_LABELS.get(targets, targets)}\n"
+        f"كل: {_sptoday_fmt_interval(interval)}\n"
+        f"آخر مزامنة: {last_sync}\n"
+        f"آخر سعر جُلب: {last_rate_txt}\n\n"
+        f"الحالي بالبوت:\n"
+        f"• Sham $ = {get_shamcash_usd_rate():,}\n"
+        f"• USDT = {get_usdt_rate():,}\n\n"
+        "المصدر يقسّم السعر القديم ÷ 100 (ليرة جديدة).\n"
+        "⚠️ التنبيه يُرسل فقط عند تغيّر السعر (أو من زر اختبار التنبيه)."
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "⛔ إيقاف التلقائي" if enabled else "✅ تفعيل التلقائي",
+            callback_data="sptoday_toggle",
+        )],
+        [
+            InlineKeyboardButton("شراء", callback_data="sptoday_side_buy"),
+            InlineKeyboardButton("مبيع", callback_data="sptoday_side_sell"),
+            InlineKeyboardButton("متوسط", callback_data="sptoday_side_mid"),
+        ],
+        [
+            InlineKeyboardButton("Sham+USDT", callback_data="sptoday_tgt_both"),
+            InlineKeyboardButton("Sham", callback_data="sptoday_tgt_sham"),
+            InlineKeyboardButton("USDT", callback_data="sptoday_tgt_usdt"),
+        ],
+        [
+            InlineKeyboardButton("كل 30د", callback_data="sptoday_int_30"),
+            InlineKeyboardButton("كل 60د", callback_data="sptoday_int_60"),
+            InlineKeyboardButton("كل 180د", callback_data="sptoday_int_180"),
+        ],
+        [
+            InlineKeyboardButton("كل 6 ساعات", callback_data="sptoday_int_360"),
+            InlineKeyboardButton("كل 12 ساعة", callback_data="sptoday_int_720"),
+            InlineKeyboardButton("كل 24 ساعة", callback_data="sptoday_int_1440"),
+        ],
+        [InlineKeyboardButton("🔄 مزامنة الآن", callback_data="sptoday_sync_now")],
+        [InlineKeyboardButton("🧪 اختبار تنبيه القناة", callback_data="sptoday_test_alert")],
+        [InlineKeyboardButton("⬅️ رجوع لتصريف الدولار", callback_data="admin_rates_menu")],
+    ])
+    return text, kb
+
+
+async def admin_sptoday_callback(update, context):
+    query = update.callback_query
+    if query.from_user.id not in ADMIN_IDS:
+        await query.answer()
+        return
+
+    data = query.data or ""
+
+    if data == "sptoday_menu":
+        await query.answer()
+        text, kb = _sptoday_menu_content()
+        await _safe_edit_message(query, text, reply_markup=kb)
+        return
+
+    if data == "sptoday_test_alert":
+        await query.answer("جاري إرسال اختبار لقناة التنبيهات…")
+        if not ALERTS_CHANNEL_ID:
+            try:
+                await query.message.reply_text(
+                    "❌ ALERTS_CHANNEL_ID غير مضبوط في بيئة التشغيل.\n"
+                    "ضيف المتغير (يبدأ بـ -100) وأعد تشغيل البوت."
+                )
+            except Exception:
+                pass
+            return
+        try:
+            await context.bot.send_message(
+                ALERTS_CHANNEL_ID,
+                "🧪 اختبار تنبيه SP-Today\n\n"
+                f"إذا وصلت هالرسالة → القناة مضبوطة والبوت أدمن فيها.\n"
+                f"المعرّف: <code>{ALERTS_CHANNEL_ID}</code>\n"
+                f"Sham $ = {get_shamcash_usd_rate():,} | USDT = {get_usdt_rate():,}",
+                parse_mode="HTML",
+            )
+            await query.message.reply_text(
+                f"✅ تم الإرسال إلى قناة التنبيهات ({ALERTS_CHANNEL_ID}).\n"
+                "افتح القناة وتأكد أن الرسالة وصلت."
+            )
+        except Exception as e:
+            logging.getLogger("sptoday").exception("sptoday test alert failed")
+            await query.message.reply_text(
+                "❌ فشل الإرسال لقناة التنبيهات.\n"
+                f"السبب: {type(e).__name__}: {e}\n\n"
+                "تأكد:\n"
+                "1) المعرف يبدأ بـ -100\n"
+                "2) البوت عضو وأدمن بالقناة\n"
+                "3) عنده صلاحية إرسال رسائل"
+            )
+        return
+
+    if data == "sptoday_sync_now":
+        await query.answer("جاري المزامنة من SP-Today…")
+        result = await asyncio.to_thread(sync_usd_rate_from_sptoday, True)
+        text, kb = _sptoday_menu_content()
+        await _safe_edit_message(query, text, reply_markup=kb)
+        if result.get("ok"):
+            note = (
+                f"{'✅ تغيّر السعر' if result.get('changed') else 'ℹ️ نفس السعر'}: "
+                f"{result['rate']:,} ل.س "
+                f"(شراء {result['buy_old']:,} / مبيع {result['sell_old']:,} قديمة)"
+            )
+            # إذا تغيّر السعر: أرسل أيضاً لقناة التنبيهات
+            if result.get("changed"):
+                try:
+                    delivered = await _notify_sptoday_rate(context.bot, result, source="يدوي")
+                    if delivered:
+                        note += "\n📢 تم إرسال التنبيه لقناة التنبيهات."
+                    elif not ALERTS_CHANNEL_ID:
+                        note += "\n⚠️ ALERTS_CHANNEL_ID غير مضبوط — ما في قناة تنبيهات."
+                    else:
+                        note += "\n⚠️ تعذّر الإرسال لقناة التنبيهات (تحقق أن البوت أدمن فيها)."
+                except Exception:
+                    logging.getLogger("sptoday").exception("manual rate alert failed")
+        else:
+            note = f"❌ فشلت المزامنة: {result.get('error')}"
+        try:
+            await query.message.reply_text(note)
+        except Exception:
+            pass
+        return
+
+    await query.answer()
+    if data == "sptoday_toggle":
+        set_sptoday_auto_enabled(not get_sptoday_auto_enabled())
+    elif data.startswith("sptoday_side_"):
+        set_sptoday_side(data.rsplit("_", 1)[-1])
+    elif data.startswith("sptoday_tgt_"):
+        set_sptoday_targets(data.rsplit("_", 1)[-1])
+    elif data.startswith("sptoday_int_"):
+        set_sptoday_interval_minutes(int(data.rsplit("_", 1)[-1]))
+
+    text, kb = _sptoday_menu_content()
+    await _safe_edit_message(query, text, reply_markup=kb)
+
+
 # الحد الأدنى للسحب حسب الطريقة (بالليرة السورية الجديدة). الطريقة غير المذكورة = بلا حد أدنى.
 WITHDRAW_MIN_BY_METHOD = {
     "Sham Cash": 1000,
@@ -267,6 +674,17 @@ except ValueError:
     WITHDRAWALS_CHANNEL_ID = 0
 
 
+# ============================
+# 🏦 قناة سجل كاشيرة: كل عملية شحن/سحب لحساب Ichancy (مع رصيد الزبون والكاشيرة قبل وبعد)
+# ============================
+# حط معرّفها (يبدأ بـ -100) بمتغير البيئة CASHIER_LOG_CHANNEL_ID (والبوت أدمن بالقناة).
+# إذا تُرك 0 لا يُرسل شيء (والبوت يكمل شغله طبيعي).
+try:
+    CASHIER_LOG_CHANNEL_ID = int(os.getenv("CASHIER_LOG_CHANNEL_ID", "0") or 0)
+except ValueError:
+    CASHIER_LOG_CHANNEL_ID = 0
+
+
 def _sham_account_lookup(address):
     """
     (اسم صاحب الحساب، رقم الحساب) من apisyria: resource=shamcash & action=lookup_account (قراءة فقط).
@@ -280,7 +698,7 @@ def _sham_account_lookup(address):
 
         payload = sham_tx._get(
             "shamcash", "lookup_account",
-            {"account_address": sham_tx.SHAM_CASH_ADDRESS, "target_address": address},
+            {"account_address": sham_tx.active_address(), "target_address": address},
         )
         info = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(info, dict):
@@ -343,6 +761,97 @@ def _withdraw_log_text(label, user_id, method, amount, fee_pct, fee, net, accoun
     return "\n".join(lines)
 
 
+def _cashier_balance():
+    """
+    رصيد الكاشيرة الحالي (None إذا تعذّر جلبه). لا ترمي استثناءً أبداً.
+    تجلبه من محفظة الأيجنت عبر ichancy_api2.get_agent_wallets (حقل balance).
+    """
+    try:
+        from ichancy_api2 import get_agent_wallets as _gaw
+        _w = _gaw()
+        if _w and _w.get("balance") is not None:
+            return float(_w.get("balance"))
+    except Exception:
+        logging.getLogger("cashier_log").exception("cashier balance fetch failed")
+    return None
+
+
+def _cl_fmt(v):
+    if v is None:
+        return "غير متاح"
+    try:
+        v = float(v)
+    except Exception:
+        return "غير متاح"
+    txt = f"{v:,.0f}" if abs(v - round(v)) < 0.005 else f"{v:,.2f}"
+    return f"{txt} {CURRENCY_LABEL}"
+
+
+# ⚠️ تنبيه نقص رصيد الكاشيرة: إذا نزل الرصيد عن الحد، ينبعت تنبيه لقناة التنبيهات فوراً
+# وبعدها يتكرر كل 30 دقيقة لحتى ينشحن الرصيد (فوق الحد) وبعدها بيوقف لحاله.
+CASHIER_LOW_BALANCE_THRESHOLD = 5000
+CASHIER_LOW_REPEAT_SECONDS = 30 * 60
+CASHIER_LOW_CHECK_SECONDS = 120
+
+
+async def cashier_low_balance_loop(application):
+    await asyncio.sleep(40)  # مهلة بعد الإقلاع
+    log = logging.getLogger("cashier_low")
+    last_sent = 0.0  # 0 = ما في تنبيه مفتوح (الرصيد كان كافي)
+    while True:
+        try:
+            bal = await asyncio.to_thread(_cashier_balance)
+            if bal is not None:  # فشل الجلب: ما منغيّر شي
+                if bal < CASHIER_LOW_BALANCE_THRESHOLD:
+                    if time.time() - last_sent >= CASHIER_LOW_REPEAT_SECONDS:
+                        await send_alert(
+                            application.bot,
+                            "🚨 تنبيه: رصيد الكاشيرة منخفض\n\n"
+                            f"🏦 الرصيد الحالي: {_cl_fmt(bal)}\n"
+                            f"⚠️ الحد الأدنى: {_cl_fmt(CASHIER_LOW_BALANCE_THRESHOLD)}\n\n"
+                            "يرجى شحن رصيد الكاشيرة. رح يتكرر التنبيه كل 30 دقيقة لحتى ينشحن."
+                        )
+                        last_sent = time.time()
+                else:
+                    last_sent = 0.0
+            await asyncio.sleep(CASHIER_LOW_CHECK_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("cashier_low_balance_loop error")
+            await asyncio.sleep(300)
+
+
+async def log_cashier_op(bot, kind, user_id, amount, bot_before, bot_after, cashier_before, cashier_after=None):
+    """
+    يسجل عملية شحن ("in") أو سحب ("out") لحساب Ichancy بقناة سجل كاشيرة.
+    cashier_after=None يعني نجلبه الآن. لا ترمي استثناءً أبداً.
+    """
+    if not CASHIER_LOG_CHANNEL_ID:
+        return False
+    try:
+        if cashier_after is None:
+            cashier_after = _cashier_balance()
+        if kind == "in":
+            title, amount_label = "🔼 شحن حساب Ichancy", "مبلغ الشحن"
+        else:
+            title, amount_label = "🔽 سحب من حساب Ichancy", "مبلغ السحب"
+        text = (
+            f"{title}\n\n"
+            f"👤 المستخدم صاحب الايدي: {user_id}\n"
+            f"💰 {amount_label}: {_cl_fmt(amount)}\n\n"
+            f"💳 رصيد الزبون في البوت قبل العملية: {_cl_fmt(bot_before)}\n"
+            f"💳 رصيد الزبون في البوت بعد العملية: {_cl_fmt(bot_after)}\n\n"
+            f"🏦 رصيد الكاشيرة قبل العملية: {_cl_fmt(cashier_before)}\n"
+            f"🏦 رصيد الكاشيرة بعد العملية: {_cl_fmt(cashier_after)}"
+        )
+        await bot.send_message(CASHIER_LOG_CHANNEL_ID, text)
+        return True
+    except Exception:
+        logging.getLogger("cashier_log").exception("cashier log send failed")
+        return False
+
+
 async def send_deposit_log(bot, text):
     """يرسل سجلاً لقناة الشحن. لا ترمي استثناءً أبداً. ترجع True إذا وصل."""
     if not DEPOSITS_CHANNEL_ID:
@@ -368,7 +877,7 @@ async def _tg_user_label(bot, user_id, tg_user=None):
 
 
 # أكواد Syriatel Cash المعروضة للزبائن — أضف كوداً جديداً هنا مع الوقت (بين علامتي تنصيص)
-SYRIATEL_CODES = ["10658195"]     # الافتراضي فقط؛ الأكواد الفعلية تُدار من لوحة الأدمن ← 📞 إدارة أكواد Syriatel
+SYRIATEL_CODES = ["72156415"]     # الافتراضي فقط؛ الأكواد الفعلية تُدار من لوحة الأدمن ← 📞 إدارة أكواد Syriatel
 sy_admin.DEFAULT_CODES = list(SYRIATEL_CODES)
 
 
@@ -542,22 +1051,62 @@ REFERRAL_CHECK_INITIAL_DELAY_SECONDS = 90
 # ============================
 SPIN_WEBAPP_BASE_URL = "https://ehsanabbas791.github.io/La_Casa/spin.html"
 
-
 _spin_notice_tasks = set()
 
+# رسائل نتيجة العجلة المخزّنة لكل مستخدم: {user_id: {"text": str, "task": Task}}.
+# القرار والجائزة بيتطبقوا من السيرفر لحظة الضغط، بس الرسالة ما بتنبعت قبل ما المستخدم يخلّص اللف:
+#   1) فوراً لما واجهة العجلة تبلّغ البوت إنو اللف خلص (Telegram.WebApp.sendData → web_app_data)
+#   2) احتياطياً بعد SPIN_NOTICE_FALLBACK_SECONDS إذا ما وصلت الإشارة (حتى ما تضيع الرسالة).
+_spin_pending = {}
+SPIN_NOTICE_FALLBACK_SECONDS = 180
 
-def _schedule_spin_notice(bot, user_id, text, delay=45):
+
+async def _flush_spin_notice(bot, user_id):
+    """بيبعت رسالة النتيجة المخزّنة للمستخدم (إن وُجدت) وبيرجّع له قائمة البوت. ما بيثق بأي بيانات من الواجهة."""
+    item = _spin_pending.pop(user_id, None)
+    if not item:
+        return False
+
+    task = item.get("task")
+    if task is not None and task is not asyncio.current_task() and not task.done():
+        task.cancel()
+
+    try:
+        await bot.send_message(user_id, item["text"], reply_markup=main_menu(user_id))
+    except Exception:
+        pass
+    return True
+
+
+def _schedule_spin_notice(bot, user_id, text, delay=SPIN_NOTICE_FALLBACK_SECONDS):
     """
-    رسالة تأكيد للكوبونات بعد delay ثانية من فتح العجلة (حتى لا تُحرق المفاجأة قبل اللف).
+    يخزّن رسالة نتيجة العجلة للمستخدم. بتنبعت لما يخلص اللف (web_app_data) أو احتياطياً بعد delay ثانية.
     """
-    async def _send():
-        await asyncio.sleep(delay)
+    old = _spin_pending.pop(user_id, None)
+    if old:
+        # رسالة قديمة لسا ما انبعتت: نبعتها هلق بدل ما تضيع
+        if old.get("task") is not None and not old["task"].done():
+            old["task"].cancel()
+
+        async def _send_old(old_text=old["text"]):
+            try:
+                await bot.send_message(user_id, old_text)
+            except Exception:
+                pass
+
+        _t = asyncio.get_running_loop().create_task(_send_old())
+        _spin_notice_tasks.add(_t)
+        _t.add_done_callback(_spin_notice_tasks.discard)
+
+    async def _fallback():
         try:
-            await bot.send_message(user_id, text)
-        except Exception:
-            pass
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        await _flush_spin_notice(bot, user_id)
 
-    task = asyncio.get_running_loop().create_task(_send())
+    task = asyncio.get_running_loop().create_task(_fallback())
+    _spin_pending[user_id] = {"text": text, "task": task}
     _spin_notice_tasks.add(task)
     task.add_done_callback(_spin_notice_tasks.discard)
 
@@ -698,8 +1247,8 @@ def _spin_remaining_text(last_spin_at, cooldown_hours) -> Optional[str]:
     return f"{max(rem_m, 1)} دقيقة"
 
 
-CHANNEL_USERNAME = "@la_casa123"
-CHANNEL_LINK = "https://t.me/la_casa123"
+CHANNEL_USERNAME = "@samer_robert"
+CHANNEL_LINK = "https://t.me/samer_robert"
 
 # القنوات المطلوب الاشتراك بها لاستخدام البوت (قناة البوت فقط حالياً)
 REQUIRED_CHANNELS = [
@@ -1258,6 +1807,17 @@ async def check_join_callback(update, context):
     else:
         await query.answer("❌ لسا ما اشتركت بكل القنوات المطلوبة", show_alert=True)
 
+def _welcome_offer_text(user_id):
+    """سطر إعلان بونص أول شحن للزبون الجديد (فاضي إذا متوقف أو الزبون شحن قبل)."""
+    try:
+        pct = get_welcome_recharge_offer(user_id)
+    except Exception:
+        return ""
+    if pct <= 0:
+        return ""
+    return f"\n🎁 بونص ترحيبي {pct:g}% إضافي على أول شحنة تشحنها بالبوت!\n"
+
+
 async def recharge_callback(update, context):
     query = update.callback_query
     await query.answer()
@@ -1267,11 +1827,37 @@ async def recharge_callback(update, context):
         if await service_blocked(query.message.reply_text, user_id, "recharge"):
             context.user_data.clear()
             return
+        if user_id not in ADMIN_IDS and not is_method_enabled("recharge", query.data):
+            context.user_data.clear()
+            await query.message.reply_text(
+                _method_stopped_text("recharge", query.data),
+                reply_markup=main_menu(user_id)
+            )
+            return
 
     if query.data == "syriatel_cash":
         context.user_data["recharge_method"] = "Syriatel Cash"
         context.user_data["recharge_currency"] = "SYP"
         context.user_data["recharge_step"] = "payment_txid"
+        context.user_data.pop("recharge_manual_code_mode", None)
+
+        # 🧾 الوضع اليدوي (احتياطي): نعرض الكود اليدوي بس، والتحقق يدوي من الإدارة
+        if _sy_manual_active():
+            _mcodes = get_sy_manual_codes()
+            context.user_data["recharge_manual_code_mode"] = True
+            text = (
+                "🟢 شحن رصيد عبر Syriatel Cash\n\n"
+                + ("ارسل الى احد الارقام التالية" if len(_mcodes) > 1 else "ارسل الى الكود التالي")
+                + " بطريقة *التحويل اليدوي*.\n\n"
+                "اقل قيمة للشحن هي 200 ليرة سورية جديدة\n\n"
+                + "\n".join(f"`{c}`" for c in _mcodes) + "\n\n\n"
+                "📌 بعد إتمام التحويل أرسل *رقم العملية فقط*.\n"
+                "🧑‍💼 التحقق من العملية يتم *يدوياً من الإدارة*، وسيصلك إشعار فور المراجعة.\n\n"
+            )
+            text += _welcome_offer_text(user_id)
+            await query.message.reply_text(text, parse_mode="Markdown", reply_markup=cancel_keyboard())
+            return
+
         text = (
             "🟢 شحن رصيد عبر Syriatel Cash\n\n"
             "ارسل الى احد الارقام التالية بطريقة *التحويل اليدوي*.\n\n"
@@ -1282,14 +1868,36 @@ async def recharge_callback(update, context):
             "🤖 سيتم التحقق من العملية تلقائياً.\n\n"
             
         )
+        text += _welcome_offer_text(user_id)
         await query.message.reply_text(text, parse_mode="Markdown", reply_markup=cancel_keyboard())
 
     elif query.data == "sham_cash":
         context.user_data["recharge_method"] = "Sham Cash"
         context.user_data["recharge_currency"] = "SYP"
         context.user_data["recharge_step"] = "payment_txid"
+        context.user_data.pop("recharge_manual_code_mode", None)
+
+        # 🧾 الوضع اليدوي (احتياطي): نعرض الكود اليدوي بس (بدون QR) والتحقق يدوي من الإدارة
+        if _sh_manual_active():
+            _mcodes = get_sh_manual_codes()
+            context.user_data["recharge_manual_code_mode"] = True
+            text = (
+                "⚡ شحن رصيد عبر Sham Cash\n\n"
+                "❗️ أقل قيمة إيداع 200 ل.س جديدة\n\n"
+                + ("⚡ ارسل الى احد العناوين التالية:" if len(_mcodes) > 1 else "⚡ ارسل الى العنوان التالي:")
+                + "\n"
+                + "\n".join(f"`{c}`" for c in _mcodes) + "\n\n"
+                "من فضلك لا تقم بإخفاء هوية حساب شام كاش الذي تقوم بالشحن منه.\n\n"
+                "📌 بعد إتمام التحويل أرسل *رقم العملية فقط*.\n"
+                "🧑‍💼 التحقق من العملية يتم *يدوياً من الإدارة*، وسيصلك إشعار فور المراجعة.\n\n"
+            )
+            text += _welcome_offer_text(user_id)
+            await query.message.reply_text(text, parse_mode="Markdown", reply_markup=cancel_keyboard())
+            return
+
         text = (
             "عملائنا المحترمين …\n\n"
+            " … أقل قيمة إيداع 200 ل.س جديدة …\n"
             "شكراً لثقتكم 💯\n\n"
             "⚡ ارسل الى العنوان …\n"
             "♦️ سليمان سامر سليمان ♦️\n\n"
@@ -1299,6 +1907,7 @@ async def recharge_callback(update, context):
             "📌 بعد إتمام التحويل أرسل *رقم العملية فقط*.\n"
             "🤖 سيتم التحقق من العملية تلقائياً.\n\n"
         )
+        text += _welcome_offer_text(user_id)
         try:
             with open("shamcash_qr.png", "rb") as photo:
                 await query.message.reply_photo(photo=photo, caption=text, parse_mode="Markdown", reply_markup=cancel_keyboard())
@@ -1316,6 +1925,28 @@ async def recharge_callback(update, context):
         context.user_data["recharge_usd_rate"] = usd_rate
         context.user_data["recharge_usd_rate_at"] = time.time()
         context.user_data["recharge_step"] = "payment_txid"
+        context.user_data.pop("recharge_manual_code_mode", None)
+
+        # 🧾 الوضع اليدوي (احتياطي): نعرض الكود اليدوي بس (بدون QR) والتحقق يدوي من الإدارة
+        if _sh_manual_active():
+            _mcodes = get_sh_manual_codes()
+            context.user_data["recharge_manual_code_mode"] = True
+            text = (
+                "⚡ شحن رصيد عبر Sham Cash (دولار)\n\n"
+                f"💱 سعر الصرف: 1 USD = {usd_rate:,} ل.س\n"
+                f"❗️ أقل قيمة للشحن: {SHAMCASH_USD_MIN:g} دولار (= {min_ls:,} ل.س)\n"
+                + (f"🎁 بونص {bonus_percent * 100:.0f}% على كل شحنة!\n" if bonus_percent > 0 else "")
+                + "\n⚡ حوّل المبلغ بالدولار (USD) من داخل تطبيق شام كاش "
+                + ("إلى أحد العناوين التالية:" if len(_mcodes) > 1 else "إلى العنوان:")
+                + "\n"
+                + "\n".join(f"`{c}`" for c in _mcodes) + "\n\n"
+                "⚠️ يجب أن يكون التحويل بعملة الدولار وليس بالليرة السورية.\n"
+                "📌 بعد إتمام التحويل أرسل *رقم العملية فقط*.\n"
+                "🧑‍💼 التحقق من العملية يتم *يدوياً من الإدارة*، وسيصلك إشعار فور المراجعة."
+            )
+            text += _welcome_offer_text(user_id)
+            await query.message.reply_text(text, parse_mode="Markdown", reply_markup=cancel_keyboard())
+            return
 
         text = (
             "⚡ شحن رصيد عبر Sham Cash (دولار)\n\n"
@@ -1329,6 +1960,7 @@ async def recharge_callback(update, context):
             "📌 بعد إتمام التحويل أرسل *رقم العملية فقط*.\n"
             "🤖 سيتم التحقق من العملية تلقائياً، ويُضاف الرصيد حسب المبلغ الفعلي المحوَّل."
         )
+        text += _welcome_offer_text(user_id)
         try:
             with open("shamcash_qr.png", "rb") as photo:
                 await query.message.reply_photo(photo=photo, caption=text, parse_mode="Markdown", reply_markup=cancel_keyboard())
@@ -1350,6 +1982,7 @@ async def recharge_callback(update, context):
             "⚠️ تأكد من إرسال على شبكة ERC20 أو BEP20 فقط\n\n"
             "❗️ أدخل قيمة الشحن بالدولار (USDT):"
         )
+        text += _welcome_offer_text(user_id)
         await query.message.reply_text(text, parse_mode="Markdown", reply_markup=cancel_keyboard())
 
     elif query.data == "back_to_menu":
@@ -1363,6 +1996,13 @@ async def withdraw_callback(update, context):
     if query.data.startswith("wd_"):
         if await service_blocked(query.message.reply_text, user_id, "withdraw"):
             context.user_data.clear()
+            return
+        if user_id not in ADMIN_IDS and not is_method_enabled("withdraw", query.data):
+            context.user_data.clear()
+            await query.message.reply_text(
+                _method_stopped_text("withdraw", query.data),
+                reply_markup=main_menu(user_id)
+            )
             return
 
         method_names = {
@@ -1495,6 +2135,8 @@ async def admin_recharge_callback(update, context):
         bonus_text = f"\n🎁 بونص: +{bonus:,} {CURRENCY_LABEL}" if bonus > 0 else ""
         if result.get("coupon_percent"):
             bonus_text += f"\n🎟️ يشمل كوبون عجلة الحظ: +{result['coupon_percent']}%"
+        if result.get("welcome_percent"):
+            bonus_text += f"\n🎁 يشمل بونص أول شحن: +{result['welcome_percent']:g}%"
 
         in_ch = _in_deposits_channel(query)
 
@@ -1519,6 +2161,8 @@ async def admin_recharge_callback(update, context):
         bonus_line = f"🎁 بونص {method}: +{bonus:,} {CURRENCY_LABEL}\n" if bonus > 0 else ""
         if result.get("coupon_percent"):
             bonus_line += f"🎟️ يشمل كوبون عجلة الحظ: +{result['coupon_percent']}%\n"
+        if result.get("welcome_percent"):
+            bonus_line += f"🎁 يشمل بونص أول شحن: +{result['welcome_percent']:g}%\n"
         try:
             await context.bot.send_message(
                 user_id,
@@ -1613,21 +2257,25 @@ async def _finish_manual_recharge(message, context, user_id, tg_user, code):
     bonus = int(ls_amount * bonus_percent)
     label = await _tg_user_label(context.bot, user_id, tg_user)
 
+    _manual_code = bool(method in ("Syriatel Cash", "Sham Cash") and ud.get("recharge_manual_code_mode"))
+
     lines = [
-        "🧾 طلب شحن — بانتظار التشييك اليدوي",
+        (f"🧾 طلب شحن — {method} عبر الكود اليدوي (احتياطي)" if _manual_code
+         else "🧾 طلب شحن — بانتظار التشييك اليدوي"),
         "",
         f"👤 المستخدم: {label}",
         f"🆔 الايدي: {user_id}",
         f"💳 الطريقة: {method}",
     ]
     if code:
-        lines.append(f"📟 الكود المشحون عليه: {code}")
+        lines.append(f"📟 {'الكود اليدوي' if _manual_code else 'الكود'} المشحون عليه: {code}")
     lines += [
         f"💰 المبلغ: {shown}",
         f"🎁 البونص المتوقع: {bonus:,} {CURRENCY_LABEL}",
         f"🔢 رقم العملية: {txid}",
         "",
-        "⚠️ تحقق من التطبيق ثم اختر:",
+        ("⚠️ التحقق التلقائي غير مستخدم هون — تأكد من وصول التحويل على الكود اليدوي ثم اختر:" if _manual_code
+         else "⚠️ تحقق من التطبيق ثم اختر:"),
     ]
     admin_text = "\n".join(lines)
     kb = admin_recharge_keyboard(user_id, ls_amount, recharge_id)
@@ -1655,7 +2303,7 @@ async def manual_check_code_callback(update, context):
         return
 
     idx = int(query.data.split("_", 1)[1])
-    _codes = _syriatel_codes()
+    _codes = context.user_data.get("manual_codes_list") or _syriatel_codes()
     if not 0 <= idx < len(_codes):
         return
 
@@ -1703,9 +2351,96 @@ async def admin_manual_check_callback(update, context):
                 f"🧾 التشييك اليدوي لـ {name}: {'✅ تم التفعيل' if new_state else '⛔ تم الإيقاف'} "
                 f"(الأدمن {query.from_user.id})"
             )
+            # نرجع لقائمة الطريقة (Syriatel / Sham) اللي ضغطت منها
+            text, kb = _mc_menu_content(_mc_cfg("sy" if key == "syriatel" else "sh"))
+            await _safe_edit_message(query, text, reply_markup=kb)
+            return
 
     text, kb = _manual_check_menu_content()
     await _safe_edit_message(query, text, reply_markup=kb)
+
+
+def _channel_test_targets():
+    """(المفتاح، الإيموجي، الاسم، معرّف القناة) لكل القنوات المعتمدة."""
+    return [
+        ("alerts", "🚨", "التنبيهات", ALERTS_CHANNEL_ID),
+        ("deposits", "📥", "الشحن", DEPOSITS_CHANNEL_ID),
+        ("withdrawals", "📤", "سجل السحب", WITHDRAWALS_CHANNEL_ID),
+        ("cashier", "🏦", "سجل كاشيرة", CASHIER_LOG_CHANNEL_ID),
+        ("reports", "📊", "التقارير", REPORTS_CHANNEL_ID),
+    ]
+
+
+def _channels_menu_content():
+    targets = _channel_test_targets()
+    lines = [f"{'✅' if cid else '⚪'} {emoji} {name}" for _k, emoji, name, cid in targets]
+    text = (
+        "🧪 اختبار القنوات\n\n"
+        "اختر قناة لإرسال رسالة تجريبية لها، أو اختبر الكل:\n\n"
+        + "\n".join(lines)
+        + "\n\n✅ مضبوطة   ⚪ غير مضبوطة"
+    )
+    btns = [
+        InlineKeyboardButton(f"{'✅' if cid else '⚪'} {emoji} {name}", callback_data=f"admin_ch_test_{key}")
+        for key, emoji, name, cid in targets
+    ]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([InlineKeyboardButton("🧪 اختبار الكل", callback_data="admin_ch_test_all")])
+    rows.append([InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _test_one_channel(bot, name, chat_id):
+    """يرسل رسالة تجريبية مباشرة للقناة (بدون أي بديل بالخاص) ويرجع (رمز، نص النتيجة)."""
+    if not chat_id:
+        return "⚪", f"{name}: غير مضبوطة"
+    try:
+        await bot.send_message(chat_id, f"🧪 رسالة تجريبية — قناة {name} تعمل ✅")
+        return "✅", f"{name}: وصلت الرسالة"
+    except Exception:
+        logging.getLogger("channel_test").exception("channel test failed: %s", name)
+        return "❌", f"{name}: تعذّر الإرسال (تأكد أن البوت أدمن بالقناة وأن المعرّف يبدأ بـ -100)"
+
+
+async def admin_channels_callback(update, context):
+    """زر لوحة الأدمن «🧪 اختبار القنوات»: قائمة اختبار لكل القنوات."""
+    query = update.callback_query
+
+    if query.from_user.id not in ADMIN_IDS:
+        await query.answer()
+        return
+
+    data = query.data or ""
+
+    if data == "admin_ch_menu":
+        await query.answer()
+        text, kb = _channels_menu_content()
+        try:
+            await query.edit_message_text(text, reply_markup=kb)
+        except BadRequest:
+            pass
+        return
+
+    if data.startswith("admin_ch_test_"):
+        key = data[len("admin_ch_test_"):]
+        targets = _channel_test_targets()
+        if key != "all":
+            targets = [t for t in targets if t[0] == key]
+            if not targets:
+                await query.answer()
+                return
+
+        await query.answer("جاري إرسال الرسائل التجريبية…")
+
+        lines = []
+        for _k, _emoji, name, cid in targets:
+            mark, msg = await _test_one_channel(context.bot, name, cid)
+            lines.append(f"{mark} {msg}")
+
+        await query.message.reply_text("🧪 نتيجة الاختبار\n\n" + "\n".join(lines))
+        return
+
+    await query.answer()
 
 
 async def admin_alert_test_callback(update, context):
@@ -1848,6 +2583,7 @@ async def handle_callback_query(update, context):
         nps_amount = ls_to_nps(balance)
 
         # تنفيذ الشحن في Ichancy
+        _cashier_before = _cashier_balance()
         success = deposit_to_player(
             player.get("playerId"),
             nps_amount,
@@ -1859,6 +2595,7 @@ async def handle_callback_query(update, context):
             # خصم الرصيد فقط بعد نجاح الشحن
             update_balance(user_id, -balance)
             log_ichancy_transaction(user_id, "in", nps_amount)
+            await log_cashier_op(context.bot, "in", user_id, balance, balance, 0, _cashier_before)
 
             await query.message.reply_text(
                 f"✅ تم شحن كامل رصيدك بنجاح!\n\n"
@@ -1992,6 +2729,7 @@ async def handle_callback_query(update, context):
         )
 
         # تنفيذ السحب
+        _cashier_before = _cashier_balance()
         api_success = withdraw_from_player(
             player_id,
             current_balance_nps,
@@ -2012,6 +2750,7 @@ async def handle_callback_query(update, context):
 
         updated_user = get_user(user_id)
         new_balance = updated_user.get("balance", 0)
+        await log_cashier_op(context.bot, "out", user_id, amount, new_balance - amount, new_balance, _cashier_before)
 
         await query.message.reply_text(
             f"✅ تم سحب كامل رصيدك من Ichancy بنجاح!\n\n"
@@ -2083,30 +2822,58 @@ async def admin_welcome_bonus_callback(update, context):
     query = update.callback_query
     await query.answer()
 
-    if query.data == "admin_welcome_bonus":
-        enabled, amount = get_welcome_bonus_config()
-        status_str = "🟢 مفعل" if enabled else "🔴 معطل"
+    if query.from_user.id not in ADMIN_IDS:
+        return
 
-        text = (
-            f"⚙️ **إعدادات البونص الترحيبي**\n\n"
-            f"الحالة الحالية: {status_str}\n"
-            f"قيمة البونص: {amount:,} {CURRENCY_LABEL}\n"
-        )
+    if query.data == "toggle_welcome_bonus":
+        # تشغيل المصاري يوقف النسبة (واحد منهم فقط)، وإيقافها يخلي البونص كله متوقف
+        money_on, _amt = get_welcome_bonus_config()
+        set_welcome_bonus_mode("off" if money_on else "money")
 
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔄 تغيير الحالة (تفعيل/تعطيل)", callback_data="toggle_welcome_bonus")],
-            [InlineKeyboardButton("✏️️ تعديل قيمة البونص", callback_data="set_welcome_bonus_amount")],
-        ])
-        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=kb)
-
-    elif query.data == "toggle_welcome_bonus":
-        enabled, amount = get_welcome_bonus_config()
-        set_welcome_bonus_config(not enabled, amount)
-        await admin_welcome_bonus_callback(update, context)
+    elif query.data == "toggle_welcome_recharge":
+        pct_on, _pct = get_welcome_recharge_config()
+        set_welcome_bonus_mode("off" if pct_on else "percent")
 
     elif query.data == "set_welcome_bonus_amount":
         context.user_data["admin_step"] = "set_welcome_bonus"
         await query.message.reply_text("✏️ أدخل القيمة الجديدة للبونص الترحيبي (بالأرقام):", reply_markup=cancel_keyboard())
+        return
+
+    elif query.data == "set_welcome_recharge_percent":
+        context.user_data["admin_step"] = "set_welcome_recharge_percent"
+        await query.message.reply_text("✏️ أدخل نسبة بونص أول شحن للزبون الجديد (مثال: 10 تعني 10%):", reply_markup=cancel_keyboard())
+        return
+
+    # عرض القائمة (admin_welcome_bonus أو بعد أي تبديل)
+    money_on, amount = get_welcome_bonus_config()
+    pct_on, percent = get_welcome_recharge_config()
+    pct_txt = f"{percent:g}"
+
+    if money_on:
+        mode_str = "💰 مصاري ثابتة"
+    elif pct_on:
+        mode_str = "📈 نسبة على أول شحن"
+    else:
+        mode_str = "🔴 متوقف"
+
+    text = (
+        "⚙️ **إعدادات البونص الترحيبي**\n\n"
+        f"النوع الفعّال: {mode_str}\n\n"
+        f"💰 مصاري ثابتة (عند إنشاء حساب iChancy): {'🟢 مفعّل' if money_on else '⚪ متوقف'}\n"
+        f"   القيمة: {amount:,} {CURRENCY_LABEL}\n\n"
+        f"📈 نسبة على أول شحن للزبون الجديد: {'🟢 مفعّل' if pct_on else '⚪ متوقف'}\n"
+        f"   النسبة: {pct_txt}%\n\n"
+        "ملاحظة: واحد منهم فقط يشتغل بنفس الوقت."
+    )
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(("⛔ إيقاف" if money_on else "✅ تشغيل") + " المصاري", callback_data="toggle_welcome_bonus")],
+        [InlineKeyboardButton("✏️ تعديل قيمة المصاري", callback_data="set_welcome_bonus_amount")],
+        [InlineKeyboardButton(("⛔ إيقاف" if pct_on else "✅ تشغيل") + " النسبة", callback_data="toggle_welcome_recharge")],
+        [InlineKeyboardButton("✏️ تعديل نسبة أول شحن", callback_data="set_welcome_recharge_percent")],
+        [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
+    ])
+    await _safe_edit_message(query, text, parse_mode="Markdown", reply_markup=kb)
 # ======================================================
 # ✅ التعديل: معالج زر "تعديل المبلغ"
 # ======================================================
@@ -2330,7 +3097,7 @@ def _auto_withdraw_menu_content():
         "وإذا فشل (أو تجاوز الحد) يبقى الطلب بقناة السحب بأزرار موافقة/رفض لتعالجه يدوياً.\n\n"
         f"الحالة: {'✅ مفعّل' if on else '⛔ متوقف'}\n"
         f"أعلى مبلغ للدفع التلقائي: {cap} (فوقه يدوي)\n\n"
-        "المتطلبات (من لوحة الأدمن ← تحويل Sham Cash):\n"
+        "المتطلبات (من لوحة الأدمن ← إدارة شام كاش):\n"
         f"• تحويل Sham Cash: {'✅ مفعّل' if transfer_on else '⛔ متوقف — لن يعمل التلقائي'}\n"
         f"• رمز التحويل: {'✅ مضبوط' if pin_ok else '⛔ غير مضبوط — لن يعمل التلقائي'}\n"
         "• تنطبق حدود العملية والحد اليومي المضبوطة هناك."
@@ -2338,7 +3105,7 @@ def _auto_withdraw_menu_content():
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("⛔ إيقاف السحب التلقائي" if on else "✅ تفعيل السحب التلقائي",
                               callback_data="admin_autowd_toggle")],
-        [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
+        [InlineKeyboardButton("⬅️ رجوع", callback_data="shtx_menu")],
     ])
     return text, kb
 
@@ -2565,8 +3332,8 @@ async def _handle_syriatel_text(update, context, text):
             f"{'✏️ استبدال ' + old + ' بـ ' if mode == 'rep' else '➕ إضافة '}{new}\n"
             f"💰 رصيد الحساب: {_sy_money(res['balance'])} {CURRENCY_LABEL}\n\n"
             "⚠️ الزبائن رح يشوفوا هالكود فوراً.\n"
-            "التحقق التلقائي من الشحن بيعتمد على إعدادات payment_api؛ إذا ما بيدعم هالحساب فعّل "
-            "«التشييك اليدوي» لـ Syriatel وجرّب شحنة صغيرة بعد التغيير.",
+            "التحقق التلقائي من الشحن بيبحث بكل الأكواد المعروضة، فهالكود رح يتحقق منه تلقائياً "
+            "طالما هو مربوط بحساب apisyria. جرّب شحنة صغيرة بعد التغيير.",
             reply_markup=kb,
         )
         return True
@@ -2994,6 +3761,35 @@ async def ichancy_callback(update, context):
         await query.message.reply_text("👋 عدنا للقائمة الرئيسية:", reply_markup=main_menu(user_id))
 
 
+async def admin_rates_menu_callback(update, context):
+    """قائمة موحّدة لأسعار صرف الدولار بالبوت (USDT / Sham / SP-Today)."""
+    query = update.callback_query
+    await query.answer()
+    if query.from_user.id not in ADMIN_IDS:
+        return
+
+    rate = get_usdt_rate()
+    usd_rate = get_shamcash_usd_rate()
+    auto_on = get_sptoday_auto_enabled()
+    side = _SPTODAY_SIDE_LABELS.get(get_sptoday_side(), get_sptoday_side())
+    auto_txt = f"✅ مفعّل ({side})" if auto_on else "⛔ متوقف"
+
+    text = (
+        "💱 <b>تصريف الدولار بالبوت</b>\n\n"
+        f"• USDT: <b>{rate:,}</b> ل.س\n"
+        f"• Sham $: <b>{usd_rate:,}</b> ل.س\n"
+        f"• SP-Today التلقائي: {auto_txt}\n\n"
+        "اختر ماذا تريد تعديل:"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"💱 تعديل USDT = {rate:,}", callback_data="admin_set_rate")],
+        [InlineKeyboardButton(f"💵 تعديل Sham $ = {usd_rate:,}", callback_data="admin_set_usd_rate")],
+        [InlineKeyboardButton("🌐 SP-Today (تحديث تلقائي)", callback_data="sptoday_menu")],
+        [InlineKeyboardButton("⬅️ رجوع", callback_data="admin_offers_menu")],
+    ])
+    await _safe_edit_message(query, text, reply_markup=kb, parse_mode="HTML")
+
+
 async def admin_set_rate_callback(update, context):
     query = update.callback_query
     await query.answer()
@@ -3037,7 +3833,7 @@ def _notice_menu_view():
             callback_data=f"admin_notice_sec_{sec}"
         )])
     text = (
-        "📢 رسائل الخدمة\n\n"
+        "📢 ايقاف / تشغيل البوت\n\n"
         "عند تفعيل رسالة لقسم معيّن، يظهر النص للمستخدم عند دخوله هذا القسم "
         "ولا يستطيع المتابعة فيه حتى توقفها.\n\n"
         "🔴 مفعّلة (القسم محجوب)\n"
@@ -3131,6 +3927,175 @@ async def admin_notice_callback(update, context):
         await query.answer()
 
 
+# ============================
+# 🔌 إيقاف / تشغيل طرق الشحن والسحب
+# ============================
+# الحالة تُخزَّن بجدول settings بمفاتيح pm_off:<kind>:<code> (القيمة "1" = موقوفة).
+# الطريقة الموقوفة: يظهر للزبون «متوقف حالياً» عند الاختيار، ولا تُحجب مرحلتا رقم العملية
+# (لأن الزبون يكون قد حوّل المال فعلاً). الأدمن غير خاضعين للإيقاف (للاختبار)، كما برسائل الخدمة.
+from database import _db as _pm_db
+
+PM_RECHARGE_METHODS = {
+    "syriatel_cash": "🟢 Syriatel Cash",
+    "crypto": "💰 USDT",
+    "sham_cash": "⚡ Sham Cash (ل.س)",
+    "sham_cash_usd": "⚡ Sham Cash (دولار $)",
+}
+PM_WITHDRAW_METHODS = {
+    "wd_syriatel": "🟢 Syriatel Cash",
+    "wd_sham": "⚡ Sham Cash",
+    "wd_usdt": "💰 USDT",
+}
+_PM_KINDS = {"recharge": PM_RECHARGE_METHODS, "withdraw": PM_WITHDRAW_METHODS}
+_PM_WITHDRAW_CODE_BY_METHOD = {"Syriatel Cash": "wd_syriatel", "Sham Cash": "wd_sham", "USDT": "wd_usdt"}
+_pm_log = logging.getLogger("payment_methods")
+
+
+def get_disabled_methods():
+    """مجموعة (kind, code) للطرق الموقوفة. عند أي خطأ → مجموعة فارغة (نفضّل استمرار الخدمة)."""
+    try:
+        with _pm_db() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM settings WHERE substr(key, 1, 7) = 'pm_off:'"
+            ).fetchall()
+    except Exception:
+        _pm_log.exception("failed to read disabled payment methods")
+        return set()
+    out = set()
+    for key, value in rows:
+        if str(value) != "1":
+            continue
+        parts = str(key).split(":", 2)
+        if len(parts) == 3:
+            out.add((parts[1], parts[2]))
+    return out
+
+
+def is_method_enabled(kind, code):
+    return (kind, code) not in get_disabled_methods()
+
+
+def set_method_enabled(kind, code, enabled):
+    with _pm_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            (f"pm_off:{kind}:{code}", "0" if enabled else "1"),
+        )
+
+
+def _method_stopped_text(kind, code):
+    label = _PM_KINDS[kind].get(code, code)
+    name = label.split(" ", 1)[-1]
+    action = "الشحن" if kind == "recharge" else "السحب"
+    return f"⛔ {action} عبر {name} متوقف حالياً.\n\nاختر طريقة أخرى أو حاول لاحقاً."
+
+
+def _pending_method_block(user_data):
+    """
+    (kind, code) إذا كان المستخدم بمنتصف إدخال بياناته بطريقة موقوفة، وإلا None.
+    مرحلتا رقم العملية (payment_txid / usdt_txid) مستثناتان عمداً: المال حُوِّل فعلاً.
+    """
+    disabled = get_disabled_methods()
+    if not disabled:
+        return None
+    if user_data.get("withdraw_step"):
+        code = _PM_WITHDRAW_CODE_BY_METHOD.get(user_data.get("withdraw_method"))
+        if code and ("withdraw", code) in disabled:
+            return ("withdraw", code)
+    if user_data.get("recharge_step") == "usdt_amount" and ("recharge", "crypto") in disabled:
+        return ("recharge", "crypto")
+    return None
+
+
+def _pm_menu_content(kind):
+    methods = _PM_KINDS[kind]
+    disabled = get_disabled_methods()
+    title = "طرق الشحن" if kind == "recharge" else "طرق السحب"
+    verb = "الشحن" if kind == "recharge" else "السحب"
+    lines = [
+        f"🔌 إيقاف / تشغيل {title}",
+        "",
+        "اضغط على الطريقة لتبديل حالتها.",
+        f"الطريقة الموقوفة بيظهر للزبون إنو {verb} فيها متوقف حالياً.",
+        "",
+    ]
+    rows = []
+    for code, label in methods.items():
+        on = (kind, code) not in disabled
+        lines.append(f"{'✅ شغّالة' if on else '⛔ متوقفة'} — {label}")
+        rows.append([InlineKeyboardButton(
+            f"{'⛔ إيقاف' if on else '✅ تشغيل'} {label}",
+            callback_data=f"admin_pm:t:{kind}:{code}",
+        )])
+    rows.append([InlineKeyboardButton("⬅️ رجوع", callback_data="admin_offers_menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def admin_pm_callback(update, context):
+    """admin_pm:m:<kind> = عرض القائمة · admin_pm:t:<kind>:<code> = تبديل الحالة."""
+    query = update.callback_query
+    await query.answer()
+
+    if query.from_user.id not in ADMIN_IDS:
+        return
+
+    parts = query.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    kind = parts[2] if len(parts) > 2 else ""
+    if kind not in _PM_KINDS:
+        return
+
+    if action == "t":
+        code = parts[3] if len(parts) > 3 else ""
+        if code not in _PM_KINDS[kind]:
+            return
+        new_enabled = not is_method_enabled(kind, code)
+        try:
+            await asyncio.to_thread(set_method_enabled, kind, code, new_enabled)
+        except Exception:
+            _pm_log.exception("failed to save payment method state (%s/%s)", kind, code)
+            await query.message.reply_text("❌ تعذّر حفظ الحالة، راجع سجل البوت.")
+            return
+        name = _PM_KINDS[kind][code].split(" ", 1)[-1]
+        verb = "الشحن" if kind == "recharge" else "السحب"
+        msg = (
+            f"🔌 {verb} عبر {name}: {'✅ تم التشغيل' if new_enabled else '⛔ تم الإيقاف'}\n"
+            f"👤 الأدمن: {query.from_user.id}"
+        )
+        try:
+            if kind == "recharge":
+                await notify_deposits(context.bot, msg)
+            else:
+                await notify_withdrawals(context.bot, msg)
+        except Exception:
+            pass
+
+    text, kb = _pm_menu_content(kind)
+    await _safe_edit_message(query, text, reply_markup=kb)
+
+
+async def admin_offers_menu_callback(update, context):
+    """زر لوحة الأدمن «إدارة الشحن والسحب»: طرق الشحن/السحب + الزيادة + التعويض + نسبة السحب + الصرف + الإهداء."""
+    query = update.callback_query
+    await query.answer()
+
+    if query.from_user.id not in ADMIN_IDS:
+        return
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔌 إيقاف / تشغيل طرق الشحن", callback_data="admin_pm:m:recharge")],
+        [InlineKeyboardButton("🔌 إيقاف / تشغيل طرق السحب", callback_data="admin_pm:m:withdraw")],
+        [InlineKeyboardButton("🎁 زيادة على الشحن", callback_data="admin_bonus_menu"),
+         InlineKeyboardButton("💸 التعويض", callback_data="admin_cashback_menu")],
+        [InlineKeyboardButton("💸 إدارة نسبة السحب", callback_data="wdfee:menu"),
+         InlineKeyboardButton("💱 تصريف الدولار", callback_data="admin_rates_menu")],
+        [InlineKeyboardButton("🎁 إدارة الإهداء", callback_data="admin_gift_limit"),
+         InlineKeyboardButton("💎 إنشاء كود هدية", callback_data="admin_create_gift")],
+        [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
+    ])
+    await _safe_edit_message(query, "💰 إدارة الشحن والسحب\n\nاختر القسم:", reply_markup=keyboard)
+
+
 async def admin_bonus_menu_callback(update, context):
     query = update.callback_query
     await query.answer()
@@ -3149,7 +4114,7 @@ async def admin_bonus_menu_callback(update, context):
         [InlineKeyboardButton(f"✏️ {label}", callback_data=f"admin_set_bonus_{key}")]
         for key, label in BONUS_METHOD_LABELS.items()
     ] + [
-        [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")]
+        [InlineKeyboardButton("⬅️ رجوع", callback_data="admin_offers_menu")]
     ])
 
     await query.edit_message_text(text, reply_markup=keyboard)
@@ -3941,16 +4906,17 @@ def _cashback_menu_content():
             InlineKeyboardButton("📊 سجل الأسبوعي", callback_data="admin_cashback_history"),
             InlineKeyboardButton("📊 سجل اليومي", callback_data="admin_cashback_history_daily"),
         ],
-        [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")]
+        [InlineKeyboardButton("⬅️ رجوع", callback_data="admin_offers_menu")]
     ])
 
     return text, keyboard
 
 
-async def _safe_edit_message(query, text, reply_markup=None):
-    """تيليغرام يرفض تعديل رسالة بنفس محتواها ("Message is not modified") — نتجاهلها فقط."""
+async def _safe_edit_message(query, text, reply_markup=None, **kwargs):
+    """تيليغرام يرفض تعديل رسالة بنفس محتواها ("Message is not modified") — نتجاهلها فقط.
+    kwargs (مثل parse_mode) تُمرَّر كما هي إلى edit_message_text."""
     try:
-        await query.edit_message_text(text, reply_markup=reply_markup)
+        await query.edit_message_text(text, reply_markup=reply_markup, **kwargs)
     except Exception as e:
         if "not modified" not in str(e).lower():
             raise
@@ -4204,7 +5170,7 @@ def _gift_admin_menu():
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("✏️ تعديل الحد الأدنى", callback_data="admin_gift_min_edit")],
         [InlineKeyboardButton("🔴 إيقاف الإهداء" if enabled else "🟢 تشغيل الإهداء", callback_data="admin_gift_toggle")],
-        [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
+        [InlineKeyboardButton("⬅️ رجوع", callback_data="admin_offers_menu")],
     ])
     return text, kb
 
@@ -4929,11 +5895,592 @@ async def _send_report_to_admin(bot, chat_id, day, partial):
         ok = await daily_report.send_report(bot, [chat_id], day, cap)
         if not ok:
             await bot.send_message(chat_id, "❌ فشل إرسال التقرير، شوف سجل البوت.")
+        return bool(ok)
     except Exception as exc:
         try:
             await bot.send_message(chat_id, f"❌ تعذّر توليد التقرير: {exc}")
         except Exception:
             pass
+        return False
+
+
+# أقصى مدة لتقرير مخصص (أيام) حتى لا يُغرق الأدمن برسائل
+CUSTOM_REPORT_MAX_DAYS = 31
+
+
+def _parse_report_date(text: str):
+    """
+    يفسّر تاريخاً بصيغ شائعة. يرجع date أو يرفع ValueError.
+    يدعم: YYYY-MM-DD | DD-MM-YYYY | DD/MM/YYYY | DD-MM | DD/MM
+    (بدون سنة = السنة الحالية بتوقيت دمشق)
+    """
+    raw = (text or "").strip().replace(".", "-").replace("/", "-")
+    raw = " ".join(raw.split())
+    if not raw:
+        raise ValueError("empty")
+
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d-%m-%y"):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            pass
+
+    # يوم-شهر بدون سنة
+    try:
+        local = datetime.now(timezone.utc).astimezone(daily_report.SYRIA_TZ)
+        d = datetime.strptime(raw, "%d-%m").date().replace(year=local.year)
+        return d
+    except ValueError:
+        pass
+
+    raise ValueError(f"bad date: {text!r}")
+
+
+
+
+def _custom_report_bounds(start_day, end_day):
+    """حدود نصية لـ SQLite: من بداية يوم البداية إلى نهاية يوم النهاية."""
+    start_s = f"{start_day.isoformat()} 00:00:00"
+    end_s = f"{end_day.isoformat()} 23:59:59"
+    return start_s, end_s
+
+
+def _fmt_money(n):
+    try:
+        n = int(n or 0)
+    except Exception:
+        n = 0
+    return f"{n:,} {CURRENCY_LABEL}"
+
+
+def _table_exists(conn, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _cols(conn, table: str) -> set:
+    try:
+        return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    except Exception:
+        return set()
+
+
+def _build_custom_period_report(start_day, end_day) -> str:
+    """
+    تقرير فترة واحد — إحصائي احترافي يغطي نفس محاور التقرير اليومي:
+    مستخدمون جدد، شحن (مع بونص وطرق)، سحب (مع عمولة وطرق)،
+    مكافآت، عجلة، إهداء/أكواد، تعويض، إحالات، حركة iChancy،
+    تعديلات الأدمن، وصافي الفترة.
+    """
+    import sqlite3
+    from database import DB_PATH
+
+    start_s, end_s = _custom_report_bounds(start_day, end_day)
+    span = (end_day - start_day).days + 1
+
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        # ---------- مستخدمون جدد ----------
+        new_users = 0
+        ucols = _cols(conn, "users")
+        if "created_at" in ucols:
+            new_users = int(conn.execute(
+                """
+                SELECT COUNT(*) FROM users
+                WHERE created_at IS NOT NULL
+                  AND created_at >= ? AND created_at <= ?
+                """,
+                (start_s, end_s),
+            ).fetchone()[0] or 0)
+
+        total_users = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] or 0)
+
+        # ---------- شحن معتمد ----------
+        rech_by_method = conn.execute(
+            """
+            SELECT method,
+                   COUNT(*) AS cnt,
+                   COALESCE(SUM(amount), 0) AS total,
+                   COALESCE(SUM(COALESCE(bonus, 0)), 0) AS bonus_total
+            FROM recharge_requests
+            WHERE status = 'approved'
+              AND COALESCE(approved_at, created_at) >= ?
+              AND COALESCE(approved_at, created_at) <= ?
+            GROUP BY method
+            ORDER BY total DESC
+            """,
+            (start_s, end_s),
+        ).fetchall()
+
+        rech_users = int(conn.execute(
+            """
+            SELECT COUNT(DISTINCT user_id) FROM recharge_requests
+            WHERE status = 'approved'
+              AND COALESCE(approved_at, created_at) >= ?
+              AND COALESCE(approved_at, created_at) <= ?
+            """,
+            (start_s, end_s),
+        ).fetchone()[0] or 0)
+
+        rech_count = sum(int(r["cnt"]) for r in rech_by_method)
+        rech_sum = sum(int(r["total"]) for r in rech_by_method)
+        rech_bonus = sum(int(r["bonus_total"]) for r in rech_by_method)
+
+        # أعلى 5 شحنات
+        top_recharges = conn.execute(
+            """
+            SELECT user_id, amount, method, COALESCE(approved_at, created_at) AS at
+            FROM recharge_requests
+            WHERE status = 'approved'
+              AND COALESCE(approved_at, created_at) >= ?
+              AND COALESCE(approved_at, created_at) <= ?
+            ORDER BY amount DESC
+            LIMIT 5
+            """,
+            (start_s, end_s),
+        ).fetchall()
+
+        # ---------- سحب معتمد ----------
+        wcols = _cols(conn, "withdraw_requests")
+        w_time = "COALESCE(approved_at, created_at)" if "approved_at" in wcols else "created_at"
+        has_method = "method" in wcols
+        has_fee = "fee_percent" in wcols
+
+        if has_method:
+            wd_by_method = conn.execute(
+                f"""
+                SELECT COALESCE(method, 'غير محدد') AS method,
+                       COUNT(*) AS cnt,
+                       COALESCE(SUM(amount), 0) AS total
+                FROM withdraw_requests
+                WHERE status = 'approved'
+                  AND {w_time} >= ? AND {w_time} <= ?
+                GROUP BY COALESCE(method, 'غير محدد')
+                ORDER BY total DESC
+                """,
+                (start_s, end_s),
+            ).fetchall()
+        else:
+            row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total
+                FROM withdraw_requests
+                WHERE status = 'approved'
+                  AND {w_time} >= ? AND {w_time} <= ?
+                """,
+                (start_s, end_s),
+            ).fetchone()
+            wd_by_method = [row] if row and int(row["cnt"] or 0) else []
+
+        wd_users = int(conn.execute(
+            f"""
+            SELECT COUNT(DISTINCT user_id) FROM withdraw_requests
+            WHERE status = 'approved'
+              AND {w_time} >= ? AND {w_time} <= ?
+            """,
+            (start_s, end_s),
+        ).fetchone()[0] or 0)
+
+        wd_count = 0
+        wd_sum = 0
+        for r in wd_by_method:
+            wd_count += int(r["cnt"] or 0)
+            wd_sum += int(r["total"] or 0)
+
+        fee_total = 0
+        if has_fee:
+            for r in conn.execute(
+                f"""
+                SELECT amount, fee_percent FROM withdraw_requests
+                WHERE status = 'approved'
+                  AND {w_time} >= ? AND {w_time} <= ?
+                """,
+                (start_s, end_s),
+            ).fetchall():
+                try:
+                    amt = int(r["amount"] or 0)
+                    pct = float(r["fee_percent"] or 0)
+                    if pct > 1:
+                        pct = pct / 100.0
+                    fee_total += int(round(amt * pct))
+                except Exception:
+                    pass
+
+        top_withdraws = conn.execute(
+            f"""
+            SELECT user_id, amount, COALESCE(method, '-') AS method, {w_time} AS at
+            FROM withdraw_requests
+            WHERE status = 'approved'
+              AND {w_time} >= ? AND {w_time} <= ?
+            ORDER BY amount DESC
+            LIMIT 5
+            """,
+            (start_s, end_s),
+        ).fetchall()
+
+        # ---------- مكافآت (ترحيبي / عجلة) ----------
+        bonus_by_kind = []
+        if _table_exists(conn, "bonus_events"):
+            bonus_by_kind = conn.execute(
+                """
+                SELECT kind, COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total
+                FROM bonus_events
+                WHERE created_at >= ? AND created_at <= ?
+                GROUP BY kind
+                ORDER BY total DESC
+                """,
+                (start_s, end_s),
+            ).fetchall()
+
+        # ---------- أكواد هدايا ----------
+        gift_codes = (0, 0)
+        if _table_exists(conn, "gift_code_uses"):
+            gift_codes = conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(amount), 0)
+                FROM gift_code_uses
+                WHERE used_at >= ? AND used_at <= ?
+                """,
+                (start_s, end_s),
+            ).fetchone()
+
+        # ---------- إهداء رصيد بين لاعبين ----------
+        gifts_sent = (0, 0)
+        if _table_exists(conn, "balance_gifts"):
+            gcols = _cols(conn, "balance_gifts")
+            gtime = "created_at" if "created_at" in gcols else None
+            if gtime:
+                gifts_sent = conn.execute(
+                    f"""
+                    SELECT COUNT(*), COALESCE(SUM(amount), 0)
+                    FROM balance_gifts
+                    WHERE {gtime} >= ? AND {gtime} <= ?
+                    """,
+                    (start_s, end_s),
+                ).fetchone()
+
+        # ---------- تعويض (cashback) ----------
+        cb_weekly = (0, 0, 0)
+        if _table_exists(conn, "cashback_payouts"):
+            cb_weekly = conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(loss_amount), 0), COALESCE(SUM(cashback_amount), 0)
+                FROM cashback_payouts
+                WHERE created_at >= ? AND created_at <= ?
+                """,
+                (start_s, end_s),
+            ).fetchone()
+
+        cb_daily = (0, 0, 0)
+        if _table_exists(conn, "daily_cashback_payouts"):
+            dcols = _cols(conn, "daily_cashback_payouts")
+            dtime = "created_at" if "created_at" in dcols else ("paid_at" if "paid_at" in dcols else None)
+            if dtime:
+                # أعمدة محتملة: loss / cashback
+                loss_col = "loss_amount" if "loss_amount" in dcols else ("loss" if "loss" in dcols else None)
+                cb_col = "cashback_amount" if "cashback_amount" in dcols else ("amount" if "amount" in dcols else None)
+                if loss_col and cb_col:
+                    cb_daily = conn.execute(
+                        f"""
+                        SELECT COUNT(*), COALESCE(SUM({loss_col}), 0), COALESCE(SUM({cb_col}), 0)
+                        FROM daily_cashback_payouts
+                        WHERE {dtime} >= ? AND {dtime} <= ?
+                        """,
+                        (start_s, end_s),
+                    ).fetchone()
+
+        # ---------- إحالات ----------
+        ref_activated = 0
+        ref_rewards = (0, 0)
+        if _table_exists(conn, "referrals"):
+            rcols = _cols(conn, "referrals")
+            if "activated_at" in rcols:
+                ref_activated = int(conn.execute(
+                    """
+                    SELECT COUNT(*) FROM referrals
+                    WHERE activated_at IS NOT NULL
+                      AND activated_at >= ? AND activated_at <= ?
+                    """,
+                    (start_s, end_s),
+                ).fetchone()[0] or 0)
+            if "rewarded" in rcols:
+                ref_rewards = conn.execute(
+                    """
+                    SELECT COUNT(*), COALESCE(SUM(reward), 0) FROM referrals
+                    WHERE rewarded = 1
+                      AND activated_at IS NOT NULL
+                      AND activated_at >= ? AND activated_at <= ?
+                    """,
+                    (start_s, end_s),
+                ).fetchone()
+
+        ref_commission = (0, 0)
+        if _table_exists(conn, "referral_commissions"):
+            ref_commission = conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(commission_amount), 0)
+                FROM referral_commissions
+                WHERE created_at >= ? AND created_at <= ?
+                """,
+                (start_s, end_s),
+            ).fetchone()
+
+        # ---------- حركة iChancy (شحن/سحب حساب اللعب) ----------
+        ich_in = (0, 0.0)
+        ich_out = (0, 0.0)
+        if _table_exists(conn, "ichancy_transactions"):
+            ich_in = conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(amount_nsp), 0)
+                FROM ichancy_transactions
+                WHERE direction = 'in'
+                  AND created_at >= ? AND created_at <= ?
+                """,
+                (start_s, end_s),
+            ).fetchone()
+            ich_out = conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(amount_nsp), 0)
+                FROM ichancy_transactions
+                WHERE direction = 'out'
+                  AND created_at >= ? AND created_at <= ?
+                """,
+                (start_s, end_s),
+            ).fetchone()
+
+        # ---------- تعديلات الأدمن ----------
+        admin_adds = (0, 0)
+        admin_subs = (0, 0)
+        admin_zeros = (0, 0)
+        if _table_exists(conn, "admin_balance_log"):
+            for action, bucket in (
+                ("add", "admin_adds"),
+                ("sub", "admin_subs"),
+                ("zero", "admin_zeros"),
+            ):
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*),
+                           COALESCE(SUM(ABS(new_balance - old_balance)), 0)
+                    FROM admin_balance_log
+                    WHERE action = ?
+                      AND created_at >= ? AND created_at <= ?
+                    """,
+                    (action, start_s, end_s),
+                ).fetchone()
+                if action == "add":
+                    admin_adds = row
+                elif action == "sub":
+                    admin_subs = row
+                else:
+                    admin_zeros = row
+
+        # ---------- معلّق حالياً (مرجع لحظي) ----------
+        pend_r = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount),0) FROM recharge_requests WHERE status='pending'"
+        ).fetchone()
+        pend_w = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount),0) FROM withdraw_requests WHERE status='pending'"
+        ).fetchone()
+
+    finally:
+        conn.close()
+
+    net = rech_sum - wd_sum
+    avg_rech = int(round(rech_sum / rech_count)) if rech_count else 0
+    avg_wd = int(round(wd_sum / wd_count)) if wd_count else 0
+    daily_rech = int(round(rech_sum / span)) if span else rech_sum
+    daily_wd = int(round(wd_sum / span)) if span else wd_sum
+
+    kind_ar = {
+        "welcome": "ترحيبي",
+        "spin": "عجلة الحظ",
+        "cash": "نقدي",
+    }
+
+    lines = [
+        "📊 تقرير مخصص — ملخص إحصائي",
+        f"📅 الفترة: {start_day.isoformat()} → {end_day.isoformat()}",
+        f"⏱️ المدة: {span} يوم",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "",
+        "👥 المستخدمون",
+        f"• جدد ضمن الفترة: {new_users:,}",
+        f"• إجمالي المسجّلين بالبوت: {total_users:,}",
+        "",
+        "📥 الشحن المعتمد",
+        f"• العمليات: {rech_count:,}",
+        f"• الزبائن الفريدون: {rech_users:,}",
+        f"• إجمالي المبالغ: {_fmt_money(rech_sum)}",
+        f"• بونص الشحن المصروف: {_fmt_money(rech_bonus)}",
+        f"• متوسط العملية: {_fmt_money(avg_rech)}",
+        f"• متوسط يومي: {_fmt_money(daily_rech)}",
+    ]
+    if rech_by_method:
+        lines.append("• تفصيل حسب الطريقة:")
+        for r in rech_by_method:
+            lines.append(
+                f"   – {r['method']}: {int(r['cnt']):,} عملية | "
+                f"{_fmt_money(r['total'])} | بونص {_fmt_money(r['bonus_total'])}"
+            )
+    else:
+        lines.append("• لا توجد شحنات معتمدة في هذه الفترة")
+
+    if top_recharges:
+        lines.append("• أكبر 5 شحنات:")
+        for i, r in enumerate(top_recharges, 1):
+            lines.append(
+                f"   {i}) 🆔 {r['user_id']} — {_fmt_money(r['amount'])} — {r['method']}"
+            )
+
+    lines += [
+        "",
+        "📤 السحب المعتمد",
+        f"• العمليات: {wd_count:,}",
+        f"• الزبائن الفريدون: {wd_users:,}",
+        f"• إجمالي المبالغ: {_fmt_money(wd_sum)}",
+        f"• متوسط العملية: {_fmt_money(avg_wd)}",
+        f"• متوسط يومي: {_fmt_money(daily_wd)}",
+    ]
+    if fee_total:
+        lines.append(f"• مجموع عمولات السحب (تقديري): {_fmt_money(fee_total)}")
+        lines.append(f"• الصافي التقريبي للزبائن: {_fmt_money(wd_sum - fee_total)}")
+    if wd_by_method and has_method:
+        lines.append("• تفصيل حسب الطريقة:")
+        for r in wd_by_method:
+            lines.append(
+                f"   – {r['method']}: {int(r['cnt']):,} عملية | {_fmt_money(r['total'])}"
+            )
+    if top_withdraws:
+        lines.append("• أكبر 5 سحوبات:")
+        for i, r in enumerate(top_withdraws, 1):
+            lines.append(
+                f"   {i}) 🆔 {r['user_id']} — {_fmt_money(r['amount'])} — {r['method']}"
+            )
+
+    lines += [
+        "",
+        "📈 صافي حركة المحفظة (شحن − سحب)",
+        f"• {_fmt_money(net)}",
+        f"• {'إيجابي ✅' if net > 0 else ('متوازن' if net == 0 else 'سالب ⚠️')}",
+    ]
+
+    # مكافآت
+    lines += ["", "🎁 المكافآت والهدايا"]
+    if bonus_by_kind:
+        for r in bonus_by_kind:
+            label = kind_ar.get(str(r["kind"]), str(r["kind"]))
+            lines.append(
+                f"• {label}: {int(r['cnt']):,} × بإجمالي {_fmt_money(r['total'])}"
+            )
+    else:
+        lines.append("• لا مكافآت مسجّلة (ترحيبي/عجلة) في الفترة")
+    lines.append(
+        f"• أكواد هدايا مُستبدلة: {int(gift_codes[0] or 0):,} | {_fmt_money(gift_codes[1])}"
+    )
+    lines.append(
+        f"• إهداء رصيد بين لاعبين: {int(gifts_sent[0] or 0):,} | {_fmt_money(gifts_sent[1])}"
+    )
+
+    # تعويض
+    lines += [
+        "",
+        "💸 التعويض (Cashback)",
+        f"• أسبوعي: {int(cb_weekly[0] or 0):,} دفعة | خسارة {_fmt_money(cb_weekly[1])} → تعويض {_fmt_money(cb_weekly[2])}",
+        f"• يومي: {int(cb_daily[0] or 0):,} دفعة | خسارة {_fmt_money(cb_daily[1])} → تعويض {_fmt_money(cb_daily[2])}",
+    ]
+
+    # إحالات
+    lines += [
+        "",
+        "🎯 الإحالات",
+        f"• إحالات تفعّلت: {ref_activated:,}",
+        f"• مكافآت تفعيل: {int(ref_rewards[0] or 0):,} | {_fmt_money(ref_rewards[1])}",
+        f"• عمولات مسجّلة: {int(ref_commission[0] or 0):,} | {_fmt_money(ref_commission[1])}",
+    ]
+
+    # iChancy
+    try:
+        ich_in_amt = float(ich_in[1] or 0)
+        ich_out_amt = float(ich_out[1] or 0)
+    except Exception:
+        ich_in_amt = ich_out_amt = 0.0
+    lines += [
+        "",
+        "🎮 حركة حسابات iChancy",
+        f"• شحن إلى اللعب: {int(ich_in[0] or 0):,} | {ich_in_amt:,.0f} {CURRENCY_LABEL}",
+        f"• سحب من اللعب: {int(ich_out[0] or 0):,} | {ich_out_amt:,.0f} {CURRENCY_LABEL}",
+        f"• صافي الحركة: {(ich_in_amt - ich_out_amt):,.0f} {CURRENCY_LABEL}",
+    ]
+
+    # أدمن
+    lines += [
+        "",
+        "🛠️ تعديلات الأدمن على الأرصدة",
+        f"• إضافة يدوية: {int(admin_adds[0] or 0):,} | {_fmt_money(admin_adds[1])}",
+        f"• خصم يدوي: {int(admin_subs[0] or 0):,} | {_fmt_money(admin_subs[1])}",
+        f"• تصفير: {int(admin_zeros[0] or 0):,} | {_fmt_money(admin_zeros[1])}",
+    ]
+
+    lines += [
+        "",
+        "⏳ معلّق حالياً (لحظة التقرير — كل الأوقات)",
+        f"• شحن معلّق: {int(pend_r[0] or 0):,} | {_fmt_money(pend_r[1])}",
+        f"• سحب معلّق: {int(pend_w[0] or 0):,} | {_fmt_money(pend_w[1])}",
+        "",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "ℹ️ تقرير مجمّع واحد للفترة — مبني من سجلات البوت المعتمدة.",
+    ]
+    return "\n".join(lines)
+
+
+async def _send_custom_range_report(bot, admin_id, start_day, end_day):
+    """
+    تقرير مخصص واحد للفترة كاملة بنفس قالب التقرير اليومي (ملف HTML + ملخص)،
+    يُرسل إلى قناة التقارير. إذا القناة غير مضبوطة أو فشل الإرسال → للأدمن بالخاص.
+    """
+    log = logging.getLogger("reports")
+    targets = list(_report_primary_targets())
+    if not targets:
+        targets = [admin_id]
+        dest_note = "الأدمن بالخاص (قناة التقارير غير مضبوطة)"
+    else:
+        dest_note = "قناة التقارير"
+
+    delivered = False
+    err = None
+    try:
+        ok = await daily_report.send_report(bot, targets, end_day, None, start_day=start_day)
+        delivered = bool(ok)
+    except Exception as exc:
+        err = exc
+        log.exception("custom report failed (%s → %s)", start_day, end_day)
+
+    if not delivered and admin_id not in targets:
+        try:
+            ok = await daily_report.send_report(bot, [admin_id], end_day, None, start_day=start_day)
+            if ok:
+                dest_note = "الأدمن بالخاص (فشل الإرسال للقناة)"
+                delivered = True
+        except Exception as exc:
+            err = err or exc
+            log.exception("custom report fallback failed (%s → %s)", start_day, end_day)
+
+    try:
+        msg = (
+            f"{'✅' if delivered else '❌'} التقرير المخصص "
+            f"({start_day.isoformat()} → {end_day.isoformat()})\n"
+        )
+        msg += f"الوجهة: {dest_note}" if delivered else (
+            "تعذّر توليد/إرسال التقرير" + (f": {err}" if err else "") + "\nشوف سجل البوت."
+        )
+        await bot.send_message(admin_id, msg)
+    except Exception:
+        pass
 
 
 async def admin_report_callback(update, context):
@@ -4951,12 +6498,13 @@ async def admin_report_callback(update, context):
             [InlineKeyboardButton("📊 تقرير أمس", callback_data="admin_report_yesterday")],
             [InlineKeyboardButton("📡 تقرير اليوم حتى الآن", callback_data="admin_report_live")],
             [InlineKeyboardButton("📅 تقرير يوم محدد", callback_data="admin_report_date")],
+            [InlineKeyboardButton("🗓️ تقرير مخصص (فترة)", callback_data="admin_report_custom")],
             [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
         ])
         dest = "قناة التقارير" if REPORTS_CHANNEL_ID else "الأدمن بالخاص"
         await query.edit_message_text(
-            "📊 التقرير اليومي\n\n"
-            f"التقرير التلقائي يوصل كل يوم 01:00 بتوقيت دمشق إلى: {dest}.\n"
+            "📊 التقارير\n\n"
+            f"التقرير اليومي التلقائي يوصل كل يوم 01:00 بتوقيت دمشق إلى: {dest}.\n"
             "التقارير اليدوية تنبعت لك هون بالخاص:",
             reply_markup=kb,
         )
@@ -4968,6 +6516,22 @@ async def admin_report_callback(update, context):
         await query.message.reply_text(
             "📅 ابعت التاريخ بصيغة YYYY-MM-DD\nمثال: 2026-10-06",
             reply_markup=cancel_keyboard(),
+        )
+        return
+
+    if action == "admin_report_custom":
+        context.user_data.clear()
+        context.user_data["admin_report_step"] = "await_custom_start"
+        await query.message.reply_text(
+            "🗓️ تقرير مخصص\n\n"
+            "أرسل **تاريخ البداية**\n\n"
+            "الصيغ المقبولة:\n"
+            "• 2026-11-20\n"
+            "• 20-11-2026\n"
+            "• 20-11  (نفس السنة الحالية)\n\n"
+            f"الحد الأقصى للفترة: {CUSTOM_REPORT_MAX_DAYS} يوم.",
+            reply_markup=cancel_keyboard(),
+            parse_mode="Markdown",
         )
         return
 
@@ -5113,7 +6677,7 @@ async def admin_shamlog_callback(update, context):
     if mode not in _SHAMLOG_MODES:
         mode = "all"
 
-    back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")]])
+    back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ رجوع", callback_data="shtx_last")]])
 
     ok, items, err = await asyncio.to_thread(sham_incoming_log.load_incoming, refresh == "1")
     if not ok:
@@ -5129,27 +6693,52 @@ async def admin_shamlog_callback(update, context):
     page = min(page, pages - 1)
     chunk = view[page * size:(page + 1) * size]
 
+    # LRM/LRI/PDI: يثبّتان اتجاه الأرقام والتاريخ (وإلا ينقلب ترتيبها بجانب الحروف العربية)
+    LRM, LRI, PDI = "\u200e", "\u2066", "\u2069"
+
     lines = [
-        f"📜 <b>سجل شام كاش — الواردة</b> (آخر {sham_incoming_log.PERIOD_DAYS} أيام)",
-        f"{sham_incoming_log.CHARGED_MARK} مشحونة: {charged_n}  ·  {sham_incoming_log.FREE_MARK} غير مشحونة: {free_n}  ·  الإجمالي: {len(items)}",
-        f"{sham_incoming_log.CHARGED_MARK} = مشحونة لمستخدم   {sham_incoming_log.FREE_MARK} = غير مشحونة",
+        f"📥 <b>التحويلات الواردة</b> — آخر {sham_incoming_log.PERIOD_DAYS} أيام",
+        f"{sham_incoming_log.CHARGED_MARK} مشحونة: {charged_n}  |  {sham_incoming_log.FREE_MARK} غير مشحونة: {free_n}  |  الإجمالي: {len(items)}",
+        f"{sham_incoming_log.CHARGED_MARK} = تم شحنها لمستخدم    {sham_incoming_log.FREE_MARK} = لم تُشحن بعد",
         "━━━━━━━━━━━━",
     ]
     if not chunk:
         lines.append("لا توجد عمليات بهذا التصنيف.")
-    for it in chunk:
+    SEP = "━━━━━━━━━━━━━━"
+    for idx, it in enumerate(chunk):
         mark = sham_incoming_log.CHARGED_MARK if it["charged"] else sham_incoming_log.FREE_MARK
+        state = "مشحونة" if it["charged"] else "غير مشحونة"
         cur = CURRENCY_LABEL if it["currency"] == "SYP" else ""
-        head = f"{mark} <b>{_esc_html(it['amount_text'])}</b> {cur}".rstrip()
+        block = []
         if it["time"]:
-            head += f"  ·  {_esc_html(it['time'][:19])}"
-        row2 = []
+            block.append(f"🕒 {LRI}{_esc_html(it['time'].replace('T', ' ')[:16])}{PDI}")
+        block.append(f"{LRM}{mark} {state}  ·  <b>{_esc_html(it['amount_text'])}</b> {cur}".rstrip())
         if it["name"]:
-            row2.append(f"👤 {_esc_html(it['name'])}")
-        row2.append(f"<code>{_esc_html(it['txid'])}</code>")
+            block.append(f"👤 {_esc_html(it['name'])}")
+        block.append(f"🔖 رقم العملية: <code>{_esc_html(it['txid'])}</code>")
         if it["charged"]:
-            row2.append(f"➜ لاعب <code>{it['user_id']}</code>")
-        lines.append(head + "\n   " + " · ".join(row2))
+            block.append(f"➜ شُحنت للاعب <code>{it['user_id']}</code>")
+        lines.append("\n".join(block))
+        if idx < len(chunk) - 1:
+            lines.append(SEP)
+    if chunk:
+        lines.append("")
+
+    # مجموع كل عملة ضمن القائمة المعروضة (حسب التصنيف المختار)
+    totals = {}
+    for it in view:
+        totals[it["currency"]] = totals.get(it["currency"], Decimal(0)) + it["amount"]
+    total_parts = []
+    for cur_code, val in totals.items():
+        if cur_code == "USD":
+            total_parts.append(f"${val:,.2f}")
+        elif val == val.to_integral_value():
+            total_parts.append(f"{int(val):,} {CURRENCY_LABEL}")
+        else:
+            total_parts.append(f"{val:,.2f} {CURRENCY_LABEL}")
+    if total_parts:
+        lines.append("💰 إجمالي هذه القائمة: " + " + ".join(total_parts))
+
     lines.append(f"\nصفحة {page + 1}/{pages}")
 
     def cb(m, pg, rf=0):
@@ -5169,7 +6758,7 @@ async def admin_shamlog_callback(update, context):
         kb_rows.append(nav_row)
     kb_rows.append([
         InlineKeyboardButton("🔄 تحديث", callback_data=cb(mode, page, 1)),
-        InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel"),
+        InlineKeyboardButton("⬅️ رجوع", callback_data="shtx_last"),
     ])
 
     try:
@@ -5214,6 +6803,8 @@ def _shcode_menu_text(st) -> str:
     ]
     if st["balances"]:
         lines.append("💰 رصيد الحساب: " + " · ".join(st["balances"]))
+    if st.get("note"):
+        lines.append("ℹ️ " + _esc_html(st["note"]))
     lines.append(f"🕒 آخر فحص: {local:%H:%M:%S} (دمشق)")
     return "\n".join(lines)
 
@@ -5229,6 +6820,50 @@ async def _shcode_show_menu(query, st):
     except BadRequest as exc:
         if "not modified" not in str(exc).lower():
             raise
+
+
+async def _shcode_send_confirm(message, context, code, owner):
+    """شاشة التأكيد قبل تبديل حساب شام كاش الفعّال (إيداع + سحب/تحويل تلقائي)."""
+    ok_probe, why_probe = await asyncio.to_thread(sham_code_health.probe_address, code)
+    try:
+        unknown = await asyncio.to_thread(sham_tx.count_unknown)
+    except Exception:
+        unknown = 0
+
+    context.user_data["admin_shcode_pending"] = code
+    context.user_data["admin_shcode_owner"] = owner      # None = حساب البيئة (SHAM_CASH_ADDRESS)
+    context.user_data["admin_shcode_step"] = "await_confirm"
+
+    if ok_probe:
+        probe = "✅ الـ API شايف هالحساب."
+    else:
+        probe = (
+            f"⚠️ الـ API ما قدر يتأكد من هالحساب: {_esc_html(why_probe)}\n"
+            "إذا أكدت، الزبائن رح يحوّلوا عليه بس التحقق التلقائي والسحب ممكن يفشلوا — "
+            "جهّز «التشييك اليدوي» من إدارة المحافظ."
+        )
+    extra = ""
+    if unknown:
+        extra = (
+            f"\n⚠️ في {unknown} تحويل غير مؤكد (unknown): حلّه قبل التبديل لأن الفحص بيتم على الحساب الفعّال "
+            "(وبحساب البيئة كاحتياط)."
+        )
+
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ تأكيد", callback_data="shcode:ok"),
+        InlineKeyboardButton("❌ إلغاء", callback_data="shcode:no"),
+    ]])
+    await message.reply_text(
+        f"🆕 الكود الجديد:\n<code>{_esc_html(code)}</code>\n"
+        f"👤 صاحب الحساب: {_esc_html(owner) if owner else 'من SHAM_CASH_OWNER_NAME (البيئة)'}\n\n"
+        f"الحالي: <code>{_esc_html(sham_code_health.get_code())}</code>\n\n"
+        f"{probe}\n\n"
+        "ℹ️ بعد التأكيد، التحقق من الإيداعات + السحب والتحويل التلقائي + الرصيد رح يصيروا على هالحساب "
+        f"فوراً بدون إعادة تشغيل.{extra}\n\n"
+        "🖼️ تذكير: صورة QR (shamcash_qr.png) لازم تتبدّل يدوياً لتطابق الكود الجديد.",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
 
 
 async def admin_shcode_callback(update, context):
@@ -5254,15 +6889,31 @@ async def admin_shcode_callback(update, context):
         await query.message.reply_text(
             "✏️ تغيير كود شام كاش\n\n"
             "ابعت الكود الجديد (16–64 حرف/رقم إنجليزي).\n"
-            "⚠️ لازم يكون هو نفسه حساب الـ API (SHAM_CASH_ADDRESS)، وإلا البوت ما رح يقدر يتحقق من التحويلات.",
+            "⚠️ لازم يكون الحساب مربوط بلوحة apisyria (نفس مفتاح الـ API). "
+            "بعدها بسألك عن اسم صاحب الحساب. التبديل بيشمل الإيداع والسحب والتحويل التلقائي، بدون إعادة تشغيل.",
             reply_markup=cancel_keyboard(),
         )
         return
 
     if action == "no":
-        context.user_data.pop("admin_shcode_step", None)
-        context.user_data.pop("admin_shcode_pending", None)
+        for _k in ("admin_shcode_step", "admin_shcode_pending", "admin_shcode_owner", "admin_shcode_suggest"):
+            context.user_data.pop(_k, None)
         await query.edit_message_text("❌ تم إلغاء تغيير الكود.")
+        return
+
+    if action == "owner_suggest":
+        sug = context.user_data.get("admin_shcode_suggest")
+        code = context.user_data.get("admin_shcode_pending")
+        if context.user_data.get("admin_shcode_step") != "await_owner" or not sug or not code:
+            await query.edit_message_text("⌛ انتهت صلاحية هالطلب. ابدأ من جديد.")
+            return
+        try:
+            owner = sham_code_health.validate_owner_name(sug)
+        except ValueError as exc:
+            await query.edit_message_text(f"❌ {exc}\nابعت الاسم يدوياً:")
+            return
+        await query.edit_message_text(f"👤 الاسم المعتمد: {owner}")
+        await _shcode_send_confirm(query.message, context, code, owner)
         return
 
     if action == "ok":
@@ -5270,9 +6921,16 @@ async def admin_shcode_callback(update, context):
         if context.user_data.get("admin_shcode_step") != "await_confirm" or not pending:
             await query.edit_message_text("⌛ انتهت صلاحية هالطلب. ابدأ من جديد.")
             return
+        owner = context.user_data.pop("admin_shcode_owner", None)
         context.user_data.pop("admin_shcode_step", None)
         context.user_data.pop("admin_shcode_pending", None)
+        context.user_data.pop("admin_shcode_suggest", None)
         try:
+            # الاسم أولاً: لحظة ما ينقلب العنوان لازم يكون الاسم الصحيح جاهز
+            if owner:
+                await asyncio.to_thread(sham_code_health.set_owner_name, owner)
+            else:
+                await asyncio.to_thread(sham_code_health.clear_owner_name)
             code = await asyncio.to_thread(sham_code_health.set_code, pending)
         except ValueError as exc:
             await query.edit_message_text(f"❌ {exc}")
@@ -5281,7 +6939,8 @@ async def admin_shcode_callback(update, context):
         await _shcode_show_menu(query, st)
         await _shtx_notify(
             context.bot,
-            f"⚡ تغيير كود شام كاش المعروض للاعبين\n👤 بواسطة: {admin_id}\n🆕 {code}\nالحالة: {'🟢 شغّال' if st['ok'] else '🔴 غير شغّال'}",
+            f"⚡ تغيير حساب شام كاش (إيداع + سحب/تحويل تلقائي)\n👤 بواسطة: {admin_id}\n🆕 {code}\n"
+            f"🧑 صاحب الحساب: {owner or 'من البيئة'}\nالحالة: {'🟢 شغّال' if st['ok'] else '🔴 غير شغّال'}",
             exclude=admin_id,
         )
         return
@@ -5611,7 +7270,7 @@ async def _wdfee_show_menu(query):
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("✏️ تغيير النسبة العامة", callback_data="wdfee:global")],
         [InlineKeyboardButton("👤 نسبة سحب لاعب معين", callback_data="wdfee:user")],
-        [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
+        [InlineKeyboardButton("⬅️ رجوع", callback_data="admin_offers_menu")],
     ])
     text = (
         "💸 إدارة نسبة السحب\n\n"
@@ -5749,6 +7408,278 @@ async def admin_wdfee_callback(update, context):
         return
 
 
+from database import _db as _pl_db
+
+
+def _player_report_data(uid: int):
+    """
+    كل أرقام تقرير «معلومات وسجل لاعب» من قاعدة البيانات (قراءة فقط).
+    None إذا اللاعب غير مسجّل.
+    """
+    import sqlite3
+    uid = int(uid)
+    with _pl_db() as conn:
+        u = conn.execute(
+            "SELECT balance, ichancy_username, ichancy_password, referral_plan FROM users WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+        if u is None:
+            return None
+        d = {"balance": int(u[0] or 0), "ich_user": u[1], "ich_pass": u[2], "plan": u[3]}
+
+        # الإيداعات (المبلغ الأصلي بدون البونص) والسحوبات المعتمدة
+        n, total = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM recharge_requests WHERE user_id=? AND status='approved'",
+            (uid,),
+        ).fetchone()
+        d["dep_n"], d["dep"] = int(n), int(total)
+
+        wd = conn.execute(
+            "SELECT amount, fee_percent FROM withdraw_requests WHERE user_id=? AND status='approved'",
+            (uid,),
+        ).fetchall()
+        fees = 0
+        for r in wd:
+            try:
+                fees += calc_withdraw_fee(int(r[0] or 0), r[1] or 0)
+            except Exception:
+                pass
+        d["wd_n"], d["wd"], d["wd_fees"] = len(wd), sum(int(r[0] or 0) for r in wd), fees
+
+        # أكواد الهدية + إهداء الرصيد + التعديلات اليدوية للأدمن
+        n, total = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM gift_code_uses WHERE user_id=?", (uid,)
+        ).fetchone()
+        d["gift_n"], d["gift"] = int(n), int(total)
+
+        n, total = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM balance_gifts WHERE receiver_id=?", (uid,)
+        ).fetchone()
+        d["bg_in_n"], d["bg_in"] = int(n), int(total)
+        n, total = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM balance_gifts WHERE sender_id=?", (uid,)
+        ).fetchone()
+        d["bg_out_n"], d["bg_out"] = int(n), int(total)
+
+        adj = {"add": (0, 0), "sub": (0, 0)}
+        for action, n, total in conn.execute(
+            """SELECT action, COUNT(*), COALESCE(SUM(ABS(new_balance - old_balance)), 0)
+               FROM admin_balance_log WHERE user_id=? AND action IN ('add','sub') GROUP BY action""",
+            (uid,),
+        ):
+            adj[action] = (int(n), int(total))
+        d["adj"] = adj
+
+        # الإحالات: عددها، المكافآت المدفوعة (النظامان القديم والجديد)، ومن أحاله
+        n, active = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(status='active'), 0) FROM referrals WHERE referrer_id=?", (uid,)
+        ).fetchone()
+        d["ref_n"], d["ref_active"] = int(n), int(active)
+
+        legacy_reward = conn.execute(
+            "SELECT COALESCE(SUM(reward), 0) FROM referrals WHERE referrer_id=? AND rewarded=1", (uid,)
+        ).fetchone()[0]
+        legacy_comm = conn.execute(
+            "SELECT COALESCE(SUM(commission_amount), 0) FROM referral_commissions WHERE referrer_id=? AND paid=1", (uid,)
+        ).fetchone()[0]
+        try:
+            burn_paid = conn.execute(
+                """SELECT COALESCE(SUM(b.amount), 0) FROM ref2_beneficiaries b
+                   JOIN ref2_cycles c ON c.id = b.cycle_id
+                   WHERE b.user_id=? AND c.status='paid'""",
+                (uid,),
+            ).fetchone()[0]
+        except sqlite3.OperationalError:
+            burn_paid = 0
+        d["ref_bonus"] = int(legacy_reward or 0) + int(legacy_comm or 0) + int(burn_paid or 0)
+
+        row = conn.execute(
+            "SELECT referrer_id FROM referrals WHERE referred_user_id=?", (uid,)
+        ).fetchone()
+        d["referrer"] = int(row[0]) if row else None
+
+        d["ref_list"] = [
+            (int(r[0]), r[1], int(r[2] or 0))
+            for r in conn.execute(
+                """SELECT r.referred_user_id, r.status,
+                          COALESCE((SELECT SUM(amount) FROM recharge_requests
+                                    WHERE user_id=r.referred_user_id AND status='approved'), 0)
+                   FROM referrals r WHERE r.referrer_id=? ORDER BY r.created_at DESC LIMIT 10""",
+                (uid,),
+            )
+        ]
+    return d
+
+
+def _player_report_text(uid, d, tg_name, tg_user, ich_balance, banned):
+    cur = CURRENCY_LABEL
+    m = lambda v: f"{int(v):,} {cur}"   # noqa: E731
+    net = d["dep"] - d["wd"]
+
+    L = ["📋 <b>معلومات وسجل لاعب</b>", "━━━━━━━━━━━━━━",
+         f"👤 الاسم: {_esc_html(tg_name) if tg_name else 'غير متاح'}",
+         f"🔗 اليوزر: {('@' + _esc_html(tg_user)) if tg_user else 'غير متاح'}",
+         f"🆔 الايدي: <code>{uid}</code>",
+         "🚫 <b>محظور من البوت</b>" if banned else "✅ غير محظور",
+         ""]
+
+    if d["ich_user"]:
+        L += ["🎮 <b>حساب Ichancy</b>",
+              f"اسم الحساب: <code>{_esc_html(str(d['ich_user']))}</code>",
+              f"كلمة السر: <code>{_esc_html(str(d['ich_pass'] or '-'))}</code>"]
+    else:
+        L += ["🎮 <b>حساب Ichancy</b>", "ما عنده حساب بعد."]
+    L.append("")
+
+    ich_txt = m(float(ich_balance)) if ich_balance is not None else "غير متاح"
+    L += ["💼 <b>الأرصدة الحالية</b>",
+          f"داخل البوت: {m(d['balance'])}",
+          f"داخل Ichancy: {ich_txt}", ""]
+
+    L += ["📊 <b>الحركة المالية (من بداية البوت)</b>",
+          f"📥 مجموع الإيداعات: {m(d['dep'])} ({d['dep_n']} عملية)",
+          f"📤 مجموع السحوبات: {m(d['wd'])} ({d['wd_n']} عملية)"]
+    if d["wd_fees"] > 0:
+        L.append(f"   منها رسوم سحب: {m(d['wd_fees'])}")
+    L.append(f"🔥 <b>صافي الحرق: {m(net)}</b>  (الإيداعات − السحوبات)")
+    if net > 0:
+        L.append(f"📈 اللاعب خسران، والبوت رابح {m(net)}")
+    elif net < 0:
+        L.append(f"📉 اللاعب رابح، والبوت خسران {m(-net)}")
+    else:
+        L.append("➖ متعادل")
+    L.append("(بدون احتساب رصيده الحالي الموجود بالبوت وIchancy)")
+
+    for key, label in (("add", "➕ إضافات يدوية من الأدمن"), ("sub", "➖ خصومات يدوية من الأدمن")):
+        n, total = d["adj"][key]
+        if n:
+            L.append(f"{label}: {m(total)} ({n} مرة)")
+    L.append("")
+
+    L += ["🎁 <b>أكواد الهدية</b>",
+          f"استخدم {d['gift_n']} كود بقيمة إجمالية {m(d['gift'])}"]
+    if d["bg_in_n"] or d["bg_out_n"]:
+        L.append(f"🔁 إهداء رصيد: استلم {m(d['bg_in'])} ({d['bg_in_n']}) | أرسل {m(d['bg_out'])} ({d['bg_out_n']})")
+    L.append("")
+
+    plan = {"hierarchical": "هرمي", "individual": "فردي"}.get(d["plan"], "لم يختر بعد")
+    L += ["🤝 <b>الإحالات</b>",
+          f"🌳 نظامه: {plan}",
+          f"👥 عدد من أحالهم: {d['ref_n']} (نشط {d['ref_active']} | معلّق {d['ref_n'] - d['ref_active']})",
+          f"💵 بونص الإحالات المستلم: {m(d['ref_bonus'])}"]
+    if d["referrer"]:
+        L.append(f"↩️ جاء عبر إحالة من: <code>{d['referrer']}</code>")
+    if d["ref_list"]:
+        L.append("")
+        L.append("آخر من أحالهم (الايدي — الحالة — إيداعاته):")
+        for rid, st, rdep in d["ref_list"]:
+            L.append(f"• <code>{rid}</code> — {'نشط' if st == 'active' else 'معلّق'} — {m(rdep)}")
+        if d["ref_n"] > len(d["ref_list"]):
+            L.append(f"... و{d['ref_n'] - len(d['ref_list'])} آخرين")
+    return "\n".join(L)
+
+
+async def _players_info_report(message, context, target_id, bot):
+    """تقرير «معلومات وسجل لاعب». يرجع True إذا اللاعب موجود وأُرسل التقرير."""
+    data = await asyncio.to_thread(_player_report_data, target_id)
+    if data is None:
+        await message.reply_text(
+            f"⚠️ ما لقيت لاعب بالـ ID {target_id}. جرب ID تاني أو اضغط تراجع:",
+            reply_markup=cancel_keyboard(),
+        )
+        return False
+
+    context.user_data.pop("admin_pl_step", None)
+
+    tg_name, tg_user = "", ""
+    try:
+        chat = await bot.get_chat(target_id)
+        tg_name = getattr(chat, "full_name", None) or getattr(chat, "first_name", None) or ""
+        tg_user = getattr(chat, "username", None) or ""
+    except Exception:
+        pass
+
+    ich_balance = None
+    if data["ich_user"]:
+        try:
+            player = await asyncio.wait_for(
+                asyncio.to_thread(get_player_by_username, data["ich_user"]), timeout=10
+            )
+            if player and player.get("balance") is not None:
+                ich_balance = player.get("balance")
+        except Exception:
+            ich_balance = None
+
+    banned = is_banned(target_id)
+    text = _player_report_text(target_id, data, tg_name, tg_user, ich_balance, banned)
+
+    if banned:
+        btn = InlineKeyboardButton("✅ إلغاء حظر هذا اللاعب", callback_data=f"admin_pl_ubpre_{target_id}")
+    else:
+        btn = InlineKeyboardButton("🚫 حظر هذا اللاعب", callback_data=f"admin_pl_bnpre_{target_id}")
+    await message.reply_text(
+        text, parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[btn]]),
+        disable_web_page_preview=True,
+    )
+    return True
+
+
+async def _players_ban_preview(message, context, target_id, mode, bot):
+    """معاينة الحظر/إلغاء الحظر + أزرار التأكيد. يرجع True إذا انتقلنا لخطوة التأكيد."""
+    if mode == "ban":
+        if target_id in ADMIN_IDS:
+            await message.reply_text("⛔ ما بيصير تحظر أدمن.", reply_markup=cancel_keyboard())
+            return False
+        info = await asyncio.to_thread(get_user_overview, target_id)
+        if info is None:
+            await message.reply_text(
+                f"⚠️ ما لقيت لاعب بالـ ID {target_id}. جرب ID تاني أو اضغط تراجع:",
+                reply_markup=cancel_keyboard(),
+            )
+            return False
+        if is_banned(target_id):
+            await message.reply_text(f"ℹ️ اللاعب {target_id} محظور أصلاً.", reply_markup=cancel_keyboard())
+            return False
+    else:
+        if not is_banned(target_id):
+            await message.reply_text(
+                f"ℹ️ اللاعب {target_id} مو محظور. جرب ID تاني أو اضغط تراجع:",
+                reply_markup=cancel_keyboard(),
+            )
+            return False
+        info = await asyncio.to_thread(get_user_overview, target_id)
+
+    context.user_data["admin_pl_step"] = f"{mode}_await_confirm"
+    context.user_data["admin_pl_ban_target"] = target_id
+
+    ok_cb = f"admin_pl_bnok_{target_id}" if mode == "ban" else f"admin_pl_ubok_{target_id}"
+    ok_label = "✅ تأكيد الحظر" if mode == "ban" else "✅ تأكيد إلغاء الحظر"
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton(ok_label, callback_data=ok_cb),
+        InlineKeyboardButton("❌ إلغاء", callback_data="admin_pl_bnno"),
+    ]])
+
+    label = await _tg_user_label(bot, target_id)
+    lines = [
+        "🚫 حظر لاعب" if mode == "ban" else "✅ إلغاء حظر لاعب",
+        "",
+        f"👤 {_esc_html(str(label))}",
+        f"🆔 المعرف: <code>{target_id}</code>",
+    ]
+    if info is not None:
+        lines.append(f"💰 الرصيد: {info['balance']:,} {CURRENCY_LABEL}")
+        if info["ichancy_username"]:
+            lines.append(f"🎮 iChancy: {_esc_html(str(info['ichancy_username']))}")
+    lines.append("")
+    lines.append(
+        "رح يتوقف عن استخدام البوت بالكامل (رسائل وأزرار). متأكد؟" if mode == "ban"
+        else "رح يرجع يقدر يستخدم البوت. متأكد؟"
+    )
+    await message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=kb)
+    return True
+
+
 async def admin_players_callback(update, context):
     query = update.callback_query
     await query.answer()
@@ -5766,8 +7697,12 @@ async def admin_players_callback(update, context):
             [InlineKeyboardButton("➕ إضافة رصيد يدوي", callback_data="admin_pl_add"),
              InlineKeyboardButton("➖ خصم رصيد يدوي", callback_data="admin_pl_sub")],
             [InlineKeyboardButton("🧹 تصفير رصيد اللاعب", callback_data="admin_pl_zero")],
+            [InlineKeyboardButton("🚫 حظر لاعب", callback_data="admin_pl_ban"),
+             InlineKeyboardButton("✅ إلغاء حظر لاعب", callback_data="admin_pl_unban")],
+            [InlineKeyboardButton("📋 معلومات وسجل لاعب", callback_data="admin_pl_info")],
             [InlineKeyboardButton("🌳 نظام إحالات لاعب", callback_data="admin_pl_rp")],
-            [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
+            [InlineKeyboardButton("🗑️ حذف حساب", callback_data="admin_delete_user")],
+            [InlineKeyboardButton("⬅️ رجوع", callback_data="admin_hub_players")],
         ])
         await query.edit_message_text("👥 إدارة اللاعبين\n\nاختر العملية:", reply_markup=kb)
         return
@@ -5779,6 +7714,38 @@ async def admin_players_callback(update, context):
             "🆔 الحصول على معرف اللاعب\n\n"
             "حوّلّي (Forward) أي رسالة من اللاعب وبعطيك الـ ID تبعه.\n"
             "ملاحظة: إذا اللاعب مخفي حسابه بإعدادات الخصوصية ما بيظهر الـ ID.",
+            reply_markup=cancel_keyboard(),
+        )
+        return
+
+    if action == "admin_pl_info":
+        context.user_data.clear()
+        context.user_data["admin_pl_step"] = "info_await_target"
+        await query.message.reply_text(
+            "📋 معلومات وسجل لاعب\n\n"
+            "ابعت ID اللاعب (أرقام فقط) أو حوّلّي رسالة منه:",
+            reply_markup=cancel_keyboard(),
+        )
+        return
+
+    if action.startswith(("admin_pl_bnpre_", "admin_pl_ubpre_")):
+        mode = "ban" if action.startswith("admin_pl_bnpre_") else "unban"
+        try:
+            target = int(action.rsplit("_", 1)[1])
+        except ValueError:
+            return
+        context.user_data.pop("admin_pl_step", None)
+        await _players_ban_preview(query.message, context, target, mode, context.bot)
+        return
+
+    if action in ("admin_pl_ban", "admin_pl_unban"):
+        mode = "ban" if action == "admin_pl_ban" else "unban"
+        context.user_data.clear()
+        context.user_data["admin_pl_step"] = f"{mode}_await_target"
+        title = "🚫 حظر لاعب" if mode == "ban" else "✅ إلغاء حظر لاعب"
+        await query.message.reply_text(
+            f"{title}\n\n"
+            "ابعت ID اللاعب (أرقام فقط) أو حوّلّي رسالة منه:",
             reply_markup=cancel_keyboard(),
         )
         return
@@ -5880,6 +7847,56 @@ async def admin_players_callback(update, context):
         await send_deposit_log(context.bot, log_text)
         return
 
+    if action.startswith(("admin_pl_bnok_", "admin_pl_ubok_")):
+        mode = "ban" if action.startswith("admin_pl_bnok_") else "unban"
+        try:
+            target = int(action.rsplit("_", 1)[1])
+        except ValueError:
+            return
+
+        if (context.user_data.get("admin_pl_step") != f"{mode}_await_confirm"
+                or context.user_data.get("admin_pl_ban_target") != target):
+            await query.edit_message_text("⌛ انتهت صلاحية هالطلب. ابدأ من جديد.")
+            return
+
+        context.user_data.pop("admin_pl_step", None)
+        context.user_data.pop("admin_pl_ban_target", None)
+
+        label = await _tg_user_label(context.bot, target)
+
+        if mode == "ban":
+            if target in ADMIN_IDS:
+                await query.edit_message_text("⛔ ما بيصير تحظر أدمن.")
+                return
+            changed = ban_user(target, admin_id)
+            await query.edit_message_text(
+                f"🚫 تم حظر اللاعب {target} من استخدام البوت." if changed
+                else f"ℹ️ اللاعب {target} محظور أصلاً."
+            )
+            if changed:
+                await notify_admins(
+                    context.bot,
+                    f"🚫 حظر لاعب\n👤 {label}\n🆔 {target}\n🛠️ بواسطة: {admin_id}",
+                )
+        else:
+            changed = unban_user(target)
+            await query.edit_message_text(
+                f"✅ تم إلغاء حظر اللاعب {target}." if changed
+                else f"ℹ️ اللاعب {target} مو محظور."
+            )
+            if changed:
+                await notify_admins(
+                    context.bot,
+                    f"✅ إلغاء حظر لاعب\n👤 {label}\n🆔 {target}\n🛠️ بواسطة: {admin_id}",
+                )
+        return
+
+    if action == "admin_pl_bnno":
+        context.user_data.pop("admin_pl_step", None)
+        context.user_data.pop("admin_pl_ban_target", None)
+        await query.edit_message_text("❎ تم الإلغاء.")
+        return
+
     if action == "admin_pl_zno":
         context.user_data.pop("admin_pl_step", None)
         context.user_data.pop("admin_pl_zero_target", None)
@@ -5930,7 +7947,8 @@ async def admin_players_forward_handler(update, context):
     step = context.user_data.get("admin_pl_step")
     wdfee_step = context.user_data.get("admin_wdfee_step")
     if step not in ("await_forward", "zero_await_target", "rp_await_target",
-                    "add_await_target", "sub_await_target") and wdfee_step != "await_user":
+                    "add_await_target", "sub_await_target",
+                    "ban_await_target", "unban_await_target", "info_await_target") and wdfee_step != "await_user":
         return
 
     uid, name, username, kind = _forward_sender(message)
@@ -5955,6 +7973,10 @@ async def admin_players_forward_handler(update, context):
         await _players_zero_preview(message, context, uid)
     elif step in ("add_await_target", "sub_await_target"):
         await _players_balance_target_preview(message, context, uid, step.split("_")[0])
+    elif step in ("ban_await_target", "unban_await_target"):
+        await _players_ban_preview(message, context, uid, step.split("_")[0], context.bot)
+    elif step == "info_await_target":
+        await _players_info_report(message, context, uid, context.bot)
     else:  # rp_await_target
         await _players_rp_preview(message, context, uid)
 
@@ -5973,6 +7995,14 @@ async def handle_admin_message_flows(update, context, text):
     # ---------- 📞 إدارة أكواد Syriatel ----------
     if context.user_data.get("admin_sy_step"):
         return await _handle_syriatel_text(update, context, text)
+
+    # ---------- 🧾 كود Syriatel اليدوي (احتياطي) ----------
+    if context.user_data.get("admin_smc_step"):
+        return await _handle_manual_code_text(update, context, text, "sy")
+
+    # ---------- 🧾 كود Sham Cash اليدوي (احتياطي) ----------
+    if context.user_data.get("admin_hmc_step"):
+        return await _handle_manual_code_text(update, context, text, "sh")
 
     # ---------- إدارة نسبة السحب ----------
     wf_step = context.user_data.get("admin_wdfee_step")
@@ -6025,24 +8055,43 @@ async def handle_admin_message_flows(update, context, text):
             await update.message.reply_text(f"❌ {exc}\nجرب مرة تانية أو اضغط تراجع:", reply_markup=cancel_keyboard())
             return True
 
+        env_addr = sham_code_health.SHAM_CASH_ADDRESS or ""
+        if env_addr and code.lower() == env_addr.lower():
+            # رجوع لحساب البيئة: اسمه من SHAM_CASH_OWNER_NAME
+            await _shcode_send_confirm(update.message, context, code, None)
+            return True
+
+        try:
+            suggestion, _num = await asyncio.to_thread(_sham_account_lookup, code)
+        except Exception:
+            suggestion = None
+
         context.user_data["admin_shcode_pending"] = code
-        context.user_data["admin_shcode_step"] = "await_confirm"
-        same = code.lower() == (sham_code_health.SHAM_CASH_ADDRESS or "").lower()
-        warn = "" if same else (
-            "\n\n⚠️ هذا الكود مختلف عن حساب الـ API (SHAM_CASH_ADDRESS): الحالة رح تظهر 🔴 لحد ما تغيّر "
-            "SHAM_CASH_ADDRESS بمتغيرات البيئة وتعيد تشغيل البوت."
-        )
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ تأكيد", callback_data="shcode:ok"),
-            InlineKeyboardButton("❌ إلغاء", callback_data="shcode:no"),
-        ]])
+        context.user_data["admin_shcode_suggest"] = suggestion
+        context.user_data["admin_shcode_step"] = "await_owner"
+        rows = []
+        if suggestion:
+            rows.append([InlineKeyboardButton(f"✅ استخدم: {suggestion[:40]}", callback_data="shcode:owner_suggest")])
+        rows.append([InlineKeyboardButton("❌ إلغاء", callback_data="shcode:no")])
         await update.message.reply_text(
-            f"🆕 الكود الجديد:\n<code>{_esc_html(code)}</code>\n\n"
-            f"الحالي: <code>{_esc_html(sham_code_health.get_code())}</code>{warn}\n\n"
-            "🖼️ تذكير: صورة QR (shamcash_qr.png) لازم تتبدّل يدوياً لتطابق الكود الجديد.",
-            parse_mode="HTML",
-            reply_markup=kb,
+            "👤 اسم صاحب الحساب الجديد\n\n"
+            "ابعت الاسم كما بيظهر بسجل العمليات بحقل «المرسِل». البوت بيستخدمه ليميّز تحويلاتنا الصادرة "
+            "عن إيداعات الزبائن، فلازم يكون مطابق بالحرف."
+            + (f"\n\nالاسم اللي رجّعه الـ API: {suggestion}" if suggestion else ""),
+            reply_markup=InlineKeyboardMarkup(rows),
         )
+        return True
+    if shcode_step == "await_owner":
+        code = context.user_data.get("admin_shcode_pending")
+        if not code:
+            context.user_data.pop("admin_shcode_step", None)
+            return True
+        try:
+            owner = sham_code_health.validate_owner_name(text)
+        except ValueError as exc:
+            await update.message.reply_text(f"❌ {exc}\nجرب مرة تانية أو اضغط تراجع:", reply_markup=cancel_keyboard())
+            return True
+        await _shcode_send_confirm(update.message, context, code, owner)
         return True
     if shcode_step == "await_confirm":
         await update.message.reply_text("اضغط «✅ تأكيد» أو «❌ إلغاء» بالرسالة اللي فوق، أو «تراجع».")
@@ -6069,6 +8118,23 @@ async def handle_admin_message_flows(update, context, text):
             await update.message.reply_text("❌ ابعت ID صحيح (أرقام فقط) أو حوّلّي رسالة من اللاعب:", reply_markup=cancel_keyboard())
             return True
         await _players_rp_preview(update.message, context, target_id)
+        return True
+    if pl_step == "info_await_target":
+        target_id = parse_admin_int(text)
+        if not target_id:
+            await update.message.reply_text("❌ ابعت ID صحيح (أرقام فقط) أو حوّلّي رسالة من اللاعب:", reply_markup=cancel_keyboard())
+            return True
+        await _players_info_report(update.message, context, target_id, context.bot)
+        return True
+    if pl_step in ("ban_await_target", "unban_await_target"):
+        target_id = parse_admin_int(text)
+        if not target_id:
+            await update.message.reply_text("❌ ابعت ID صحيح (أرقام فقط) أو حوّلّي رسالة من اللاعب:", reply_markup=cancel_keyboard())
+            return True
+        await _players_ban_preview(update.message, context, target_id, pl_step.split("_")[0], context.bot)
+        return True
+    if pl_step in ("ban_await_confirm", "unban_await_confirm"):
+        await update.message.reply_text("اضغط «✅ تأكيد» أو «❌ إلغاء» بالرسالة اللي فوق، أو «تراجع».")
         return True
     if pl_step == "zero_await_confirm":
         await update.message.reply_text("اضغط «✅ تأكيد التصفير» أو «❌ إلغاء» بالرسالة اللي فوق، أو «تراجع».")
@@ -6122,9 +8188,9 @@ async def handle_admin_message_flows(update, context, text):
     # ---------- تقرير يوم محدد: استلام التاريخ ----------
     if context.user_data.get("admin_report_step") == "await_date":
         try:
-            day = datetime.strptime(text.strip(), "%Y-%m-%d").date()
+            day = _parse_report_date(text)
         except ValueError:
-            await update.message.reply_text("❌ الصيغة غلط. مثال صحيح: 2026-10-06")
+            await update.message.reply_text("❌ الصيغة غلط. مثال صحيح: 2026-10-06 أو 06-10-2026")
             return True
 
         last_done, current = _report_days()
@@ -6135,6 +8201,80 @@ async def handle_admin_message_flows(update, context, text):
         context.user_data.pop("admin_report_step", None)
         await update.message.reply_text("⏳ جاري تجهيز التقرير...", reply_markup=main_menu(user_id))
         context.application.create_task(_send_report_to_admin(context.bot, user_id, day, day == current))
+        return True
+
+    # ---------- تقرير مخصص: تاريخ البداية ----------
+    if context.user_data.get("admin_report_step") == "await_custom_start":
+        try:
+            start_day = _parse_report_date(text)
+        except ValueError:
+            await update.message.reply_text(
+                "❌ صيغة تاريخ البداية غلط.\n"
+                "مثال: 2026-11-20 أو 20-11-2026 أو 20-11"
+            )
+            return True
+
+        last_done, current = _report_days()
+        if start_day > current:
+            await update.message.reply_text("❌ تاريخ البداية بالمستقبل.")
+            return True
+
+        context.user_data["admin_report_custom_start"] = start_day.isoformat()
+        context.user_data["admin_report_step"] = "await_custom_end"
+        await update.message.reply_text(
+            f"✅ البداية: {start_day.isoformat()}\n\n"
+            "الآن أرسل **تاريخ النهاية** (نفس صيغ التاريخ).\n"
+            f"يجب أن يكون ≥ البداية ولا يتجاوز {CUSTOM_REPORT_MAX_DAYS} يوم من البداية.",
+            parse_mode="Markdown",
+            reply_markup=cancel_keyboard(),
+        )
+        return True
+
+    # ---------- تقرير مخصص: تاريخ النهاية ----------
+    if context.user_data.get("admin_report_step") == "await_custom_end":
+        try:
+            end_day = _parse_report_date(text)
+        except ValueError:
+            await update.message.reply_text(
+                "❌ صيغة تاريخ النهاية غلط.\n"
+                "مثال: 2026-12-15 أو 15-12-2026 أو 15-12"
+            )
+            return True
+
+        start_raw = context.user_data.get("admin_report_custom_start")
+        try:
+            start_day = datetime.strptime(start_raw, "%Y-%m-%d").date()
+        except Exception:
+            context.user_data.pop("admin_report_step", None)
+            context.user_data.pop("admin_report_custom_start", None)
+            await update.message.reply_text("❌ ضاعت البداية، ابدأ من جديد من قائمة التقارير.")
+            return True
+
+        last_done, current = _report_days()
+        if end_day > current:
+            await update.message.reply_text("❌ تاريخ النهاية بالمستقبل.")
+            return True
+        if end_day < start_day:
+            await update.message.reply_text("❌ تاريخ النهاية قبل البداية. أعد إرسال تاريخ نهاية صحيح.")
+            return True
+        span = (end_day - start_day).days + 1
+        if span > CUSTOM_REPORT_MAX_DAYS:
+            await update.message.reply_text(
+                f"❌ الفترة طويلة ({span} يوم). الحد الأقصى {CUSTOM_REPORT_MAX_DAYS} يوم.\n"
+                "قصّر الفترة أو اطلبها على دفعات."
+            )
+            return True
+
+        context.user_data.pop("admin_report_step", None)
+        context.user_data.pop("admin_report_custom_start", None)
+        await update.message.reply_text(
+            f"⏳ جاري تجهيز التقرير المخصص\n"
+            f"من {start_day.isoformat()} إلى {end_day.isoformat()} ({span} يوم)...",
+            reply_markup=main_menu(user_id),
+        )
+        context.application.create_task(
+            _send_custom_range_report(context.bot, user_id, start_day, end_day)
+        )
         return True
 
     # ---------- رسالة جماعية: استلام النص ----------
@@ -6251,7 +8391,7 @@ async def admin_users_callback(update, context):
     if nav_buttons:
         keyboard.append(nav_buttons)
     keyboard.append([InlineKeyboardButton("🔄 تحديث", callback_data=f"admin_users_{page}")])
-    keyboard.append([InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")])
+    keyboard.append([InlineKeyboardButton("⬅️ رجوع", callback_data="admin_hub_players")])
 
     await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
 #-------------------------------
@@ -6312,43 +8452,49 @@ async def ichancy_players_callback(update, context):
     if nav_buttons:
         keyboard.append(nav_buttons)
     keyboard.append([InlineKeyboardButton("🔄 تحديث", callback_data=f"ichancy_players_{offset}")])
-    keyboard.append([InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")])
+    keyboard.append([InlineKeyboardButton("⬅️ رجوع", callback_data="admin_hub_players")])
 
     await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
-def _admin_panel_keyboard(rate, usd_rate, notice_flag="", sham_mark="⚪"):
+def _admin_panel_keyboard(rate, usd_rate, notice_flag="", sham_mark="⚪", bot_on=True):
     """لوحة تحكم الأدمن — زرّان بكل صف (مشتركة بين زر اللوحة وزر الرجوع إليها)."""
     B = InlineKeyboardButton
+    bot_toggle = (
+        "✅ البوت يعمل — اضغط للإيقاف (صيانة)" if bot_on
+        else "🛑 البوت متوقف (صيانة) — اضغط للتشغيل"
+    )
     return InlineKeyboardMarkup([
-        [B("👥 مستخدمو البوت", callback_data="admin_users_1"),
-         B("🎮 لاعبو iChancy", callback_data="ichancy_players_0")],
-        [B(f"💱 USDT = {rate:,}", callback_data="admin_set_rate"),
-         B(f"💵 Sham $ = {usd_rate:,}", callback_data="admin_set_usd_rate")],
-        [B("🎁 البونص الترحيبي", callback_data="admin_welcome_bonus"),
-         B(f"📢 رسائل الخدمة{notice_flag}", callback_data="admin_notice_menu")],
-        [B("💸 تحويل Sham Cash", callback_data="shtx_menu"),
-         B("📜 السجل", callback_data="shamlog:all:0:1")],
-        [B(f"{sham_mark} إدارة أكواد الشام كاش", callback_data="shcode:menu")],
-        [B("🎁 نسب بونص الشحن", callback_data="admin_bonus_menu"),
-         B("💸 التعويض", callback_data="admin_cashback_menu")],
+        [B(bot_toggle, callback_data="admin_bot_toggle")],
+        [B(f"📢 حجب أقسام / رسائل خدمة{notice_flag}", callback_data="admin_notice_menu")],
+        [B("👥 اللاعبون", callback_data="admin_hub_players")],
+        [B("💰 إدارة الشحن والسحب", callback_data="admin_offers_menu")],
+        [B("👛 إدارة المحافظ" + (" 🔴" if sham_mark == "🔴" else ""), callback_data="admin_wallets_menu")],
+        [B("🎁 البونص الترحيبي", callback_data="admin_welcome_bonus")],
         [B("🎯 عمولة الإحالة", callback_data="admin_referral_menu"),
          B("🎡 عجلة الحظ", callback_data="admin_spin_menu")],
-        [B("💎 إنشاء كود هدية", callback_data="admin_create_gift"),
-         B("🎁 إدارة الإهداء", callback_data="admin_gift_limit")],
-        [B("🗑️ حذف حساب", callback_data="admin_delete_user"),
-         B("👥 إدارة اللاعبين", callback_data="admin_pl_menu")],
         [B("📣 رسالة جماعية", callback_data="admin_broadcast"),
          B("✉️ رسالة فردية", callback_data="admin_dm")],
-        [B("📊 التقرير اليومي", callback_data="admin_report_menu"),
-         B("💸 إدارة نسبة السحب", callback_data="wdfee:menu")],
-        [B("🤖 السحب التلقائي (Sham)", callback_data="admin_autowd_menu"),
-         B("🧾 التشييك اليدوي للشحن", callback_data="admin_mc_menu")],
-        [B("📞 إدارة أكواد Syriatel", callback_data="admin_sy_menu")],
-        [B(f"{'✅' if WITHDRAWALS_CHANNEL_ID else '⚪'} اختبار قناة سجل السحب", callback_data="admin_withdraw_log_test")],
-        [B(f"{'✅' if ALERTS_CHANNEL_ID else '⚪'} اختبار قناة التنبيهات", callback_data="admin_alert_test"),
-         B(f"{'✅' if DEPOSITS_CHANNEL_ID else '⚪'} اختبار قناة الشحن", callback_data="admin_deposit_log_test")],
+        [B("📊 التقارير", callback_data="admin_report_menu")],
+        [B("🧪 اختبار القنوات", callback_data="admin_ch_menu")],
     ])
+
+
+async def admin_players_hub_callback(update, context):
+    """زر لوحة الأدمن «اللاعبون»: مستخدمو البوت + لاعبو iChancy + إدارة اللاعبين."""
+    query = update.callback_query
+    await query.answer()
+
+    if query.from_user.id not in ADMIN_IDS:
+        return
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("👥 مستخدمو البوت", callback_data="admin_users_1")],
+        [InlineKeyboardButton("🎮 لاعبو iChancy", callback_data="ichancy_players_0")],
+        [InlineKeyboardButton("👥 إدارة اللاعبين", callback_data="admin_pl_menu")],
+        [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
+    ])
+    await _safe_edit_message(query, "👥 اللاعبون\n\nاختر القسم:", reply_markup=kb)
 
 
 async def admin_panel_callback(update, context):
@@ -6363,12 +8509,357 @@ async def admin_panel_callback(update, context):
     notice_flag = " 🔴" if any_service_notice_active() else ""
 
     sham_mark = await _sham_code_mark()
-    keyboard = _admin_panel_keyboard(rate, usd_rate, notice_flag, sham_mark)
+    bot_on = await asyncio.to_thread(is_bot_enabled)
+    keyboard = _admin_panel_keyboard(rate, usd_rate, notice_flag, sham_mark, bot_on=bot_on)
 
+    status = "✅ يعمل للزبائن" if bot_on else "🛑 متوقف (صيانة) — الزبائن لا يستطيعون استخدامه"
     await query.edit_message_text(
-        "🛠️ لوحة تحكم الأدمن",
+        f"🛠️ لوحة تحكم الأدمن\n\nحالة البوت: {status}",
         reply_markup=keyboard
     )
+
+
+async def admin_bot_toggle_callback(update, context):
+    """تبديل إيقاف/تشغيل البوت بالكامل (وضع الصيانة)."""
+    query = update.callback_query
+    if query.from_user.id not in ADMIN_IDS:
+        await query.answer()
+        return
+
+    try:
+        current = await asyncio.to_thread(is_bot_enabled)
+        new_state = not current
+        await asyncio.to_thread(set_bot_enabled, new_state)
+    except Exception:
+        _BOT_MAINT_LOG.exception("failed to toggle bot_enabled")
+        await query.answer("❌ تعذّر حفظ الحالة", show_alert=True)
+        return
+
+    if new_state:
+        await query.answer("✅ تم تشغيل البوت — الزبائن يستطيعون استخدامه")
+    else:
+        await query.answer("🛑 تم إيقاف البوت — الزبائن يرون رسالة الصيانة", show_alert=True)
+
+    rate = get_usdt_rate()
+    usd_rate = get_shamcash_usd_rate()
+    notice_flag = " 🔴" if any_service_notice_active() else ""
+    sham_mark = await _sham_code_mark()
+    keyboard = _admin_panel_keyboard(rate, usd_rate, notice_flag, sham_mark, bot_on=new_state)
+    status = "✅ يعمل للزبائن" if new_state else "🛑 متوقف (صيانة) — الزبائن لا يستطيعون استخدامه"
+    try:
+        await query.edit_message_text(
+            f"🛠️ لوحة تحكم الأدمن\n\nحالة البوت: {status}",
+            reply_markup=keyboard
+        )
+    except Exception:
+        pass
+
+    # تنبيه للأدمن/قناة التنبيهات
+    try:
+        who = query.from_user.id
+        note = (
+            f"{'✅ تم تشغيل البوت' if new_state else '🛑 تم إيقاف البوت (صيانة)'}\n"
+            f"👮 الأدمن: {who}\n"
+            f"{'الزبائن يستطيعون استخدام البوت من جديد.' if new_state else 'أي تفاعل من الزبون يظهر له: البوت حالياً بحالة صيانة.'}"
+        )
+        await send_alert(context.bot, note)
+    except Exception:
+        pass
+
+
+# ============================
+# 🧾 الكود اليدوي (احتياطي) لـ Syriatel Cash و Sham Cash:
+# لما يتوقف التحقق التلقائي (تطبيق/API) الأدمن بيضيف كود تاني وبيفعّل الوضع اليدوي،
+# فبيشوف الزبائن هالكود بس، وكل شحنة بتوصل لقناة الشحن مع أزرار ✅ قبول / ❌ رفض
+# (نفس مسار التشييك اليدوي الحالي). نفس الكود لازم يخدم الطريقتين، فبنستخدم إعدادات لكل واحدة.
+# ============================
+MC_MAX_CODES = 5
+
+
+def _mc_validate_sy(text):
+    raw = re.sub(r"[\s\-]", "", text.strip().translate(_ARABIC_DIGITS))
+    if not (raw.isascii() and raw.isdigit() and 4 <= len(raw) <= 15):
+        raise ValueError("ابعت الكود أرقام فقط (من 4 لـ 15 خانة).")
+    return raw
+
+
+def _mc_validate_sh(text):
+    code = sham_code_health.validate_code(text)  # بيرمي ValueError برسالة واضحة
+    if "," in code:
+        raise ValueError("الكود ما لازم يحتوي فاصلة.")
+    return code
+
+
+def _mc_cfg(key):
+    if key == "sy":
+        return {
+            "key": "sy", "pfx": "smc", "title": "Syriatel", "method": "Syriatel Cash", "mc_key": "syriatel",
+            "get_codes": get_sy_manual_codes, "set_codes": set_sy_manual_codes,
+            "get_mode": get_sy_manual_mode, "set_mode": set_sy_manual_mode,
+            "auto_codes": _syriatel_codes, "validate": _mc_validate_sy,
+            "app_hint": "تطبيق «أقرب إليك»",
+            "extra": "",
+        }
+    return {
+        "key": "sh", "pfx": "hmc", "title": "Sham Cash", "method": "Sham Cash", "mc_key": "shamcash",
+        "get_codes": get_sh_manual_codes, "set_codes": set_sh_manual_codes,
+        "get_mode": get_sh_manual_mode, "set_mode": set_sh_manual_mode,
+        "auto_codes": lambda: [sham_code_health.get_code()], "validate": _mc_validate_sh,
+        "app_hint": "الـ API",
+        "extra": "\n🖼️ ملاحظة: صورة QR ما بتنعرض للزبون بالوضع اليدوي (لأنها تخص الكود التلقائي).",
+    }
+
+
+def _mc_h(code):
+    import hashlib
+    return hashlib.sha1(str(code).lower().encode("utf-8")).hexdigest()[:8]
+
+
+def _mc_clear(context, cfg):
+    for k in (f"admin_{cfg['pfx']}_step", f"admin_{cfg['pfx']}_new"):
+        context.user_data.pop(k, None)
+
+
+def _mc_active(key):
+    """الوضع اليدوي شغّال فعلاً (مفعّل + في كود واحد على الأقل). ما بيرمي استثناء أبداً."""
+    try:
+        cfg = _mc_cfg(key)
+        return bool(cfg["get_mode"]() and cfg["get_codes"]())
+    except Exception:
+        return False
+
+
+def _sy_manual_active():
+    return _mc_active("sy")
+
+
+def _sh_manual_active():
+    return _mc_active("sh")
+
+
+def _mc_menu_content(cfg):
+    codes = cfg["get_codes"]()
+    on = bool(cfg["get_mode"]() and codes)
+    check_on = bool(get_manual_check(cfg["mc_key"]))
+    ch = "✅ مضبوطة" if DEPOSITS_CHANNEL_ID else "⚠️ غير مضبوطة (الطلبات ستصل للأدمن بالخاص)"
+    pfx = cfg["pfx"]
+    lines = [
+        f"🧾 التشييك اليدوي — {cfg['title']}",
+        "",
+        "لما يتعطّل التحقق التلقائي عندك خيارين، وكل شحنة فيهم بتوصل لقناة الشحن مع أزرار ✅ قبول / ❌ رفض:",
+        "",
+        "1️⃣ تشييك يدوي بنفس الكود",
+        "الزبون بيحوّل على الكود العادي، والبوت بيتجاوز الـ API وبيرسل الطلب للأدمن.",
+        f"📌 استخدمه لما الكود شغّال والأموال عم توصل بس التحقق التلقائي واقف ({cfg['app_hint']} معطّل أو عم يرجّع أخطاء).",
+        f"الحالة: {'✅ مفعّل' if check_on else '⛔ متوقف (تلقائي)'}",
+        "",
+        "2️⃣ كود يدوي بديل",
+        "بتبدّل الكود اللي بيشوفه الزبائن بكود تاني، والتحقق يدوي دائماً.",
+        "📌 استخدمه لما الكود نفسه ما عاد يستقبل أو التطبيق المرتبط فيه وقف.",
+        "الحالة: " + ("🟢 مفعّل — الزبائن عم يشوفوا الكود البديل" if on
+                      else f"⚪ متوقف — الزبائن عم يشوفوا كود {cfg['title']} العادي"),
+        "",
+        "📟 الأكواد البديلة:",
+    ]
+    if codes:
+        lines += [f"{i}) {c}" for i, c in enumerate(codes, 1)]
+    else:
+        lines.append("— ما في أي كود مضاف —")
+    lines += ["", "ℹ️ إذا فعّلت الخيارين مع بعض، الكود البديل بياخد الأولوية.", f"📥 قناة الشحن: {ch}"]
+    if cfg["extra"]:
+        lines.append(cfg["extra"])
+
+    rows = [
+        [InlineKeyboardButton(
+            ("⛔ إيقاف" if check_on else "✅ تفعيل") + " التشييك اليدوي بنفس الكود",
+            callback_data=f"admin_mc_toggle_{cfg['mc_key']}")],
+        [InlineKeyboardButton(
+            ("⛔ إيقاف" if on else "✅ تفعيل") + " الكود البديل",
+            callback_data=f"admin_{pfx}_toggle")],
+    ]
+    if len(codes) < MC_MAX_CODES:
+        rows.append([InlineKeyboardButton("➕ إضافة كود بديل", callback_data=f"admin_{pfx}_add")])
+    for i, c in enumerate(codes, 1):
+        rows.append([InlineKeyboardButton(f"🗑 حذف {i}) {c[:24]}", callback_data=f"admin_{pfx}_del_{_mc_h(c)}")])
+    rows.append([InlineKeyboardButton("⬅️ رجوع", callback_data="admin_wallets_menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def admin_manual_code_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+    admin_id = query.from_user.id
+
+    if admin_id not in ADMIN_IDS:
+        return
+    data = query.data
+    key = "sy" if data.startswith("admin_smc_") else "sh"
+    cfg = _mc_cfg(key)
+    pfx = cfg["pfx"]
+    action = data[len(f"admin_{pfx}_"):]
+
+    async def _show():
+        text, kb = _mc_menu_content(cfg)
+        await _safe_edit_message(query, text, reply_markup=kb)
+
+    if action == "menu":
+        _mc_clear(context, cfg)
+        await _show()
+        return
+
+    # أي تغيير على الأكواد المعروضة للزبائن: فقط لمن يملك صلاحية التحويل (نفس صلاحية تغيير أكواد Syriatel)
+    if not shtx_user_allowed(admin_id):
+        await query.message.reply_text("⛔ غير مصرّح لك بهالإجراء.")
+        return
+
+    codes = cfg["get_codes"]()
+
+    if action == "toggle":
+        new_state = not cfg["get_mode"]()
+        if new_state and not codes:
+            await query.message.reply_text("⚠️ ضيف كود يدوي أولاً قبل التفعيل.")
+            return
+        cfg["set_mode"](new_state)
+        if new_state:
+            msg = (f"🧾 كود {cfg['title']} اليدوي: ✅ تم التفعيل\n"
+                   f"📟 الأكواد: {', '.join(codes)}\n"
+                   f"⚠️ شحن {cfg['title']} صار بتشييك يدوي (قبول/رفض من قناة الشحن).")
+        else:
+            msg = f"🧾 كود {cfg['title']} اليدوي: ⛔ تم الإيقاف — رجع التحقق التلقائي."
+        await _shtx_notify(context.bot, f"{msg}\n👤 الأدمن: {admin_id}")
+        await _show()
+        return
+
+    if action == "add":
+        if len(codes) >= MC_MAX_CODES:
+            await query.message.reply_text(f"⚠️ وصلت للحد الأقصى ({MC_MAX_CODES} أكواد). احذف كود قبل ما تضيف.")
+            return
+        _mc_clear(context, cfg)
+        context.user_data[f"admin_{pfx}_step"] = "code_await"
+        hint = "أرقام فقط، من 4 لـ 15 خانة" if key == "sy" else "16–64 حرف/رقم إنجليزي"
+        await query.message.reply_text(
+            f"➕ ابعت كود {cfg['title']} اليدوي ({hint}):",
+            reply_markup=cancel_keyboard()
+        )
+        return
+
+    if action == "ok":
+        new = context.user_data.get(f"admin_{pfx}_new")
+        if context.user_data.get(f"admin_{pfx}_step") != "code_confirm" or not new:
+            await _safe_edit_message(query, "⌛ انتهت صلاحية الطلب. افتح القائمة من جديد.")
+            return
+        _mc_clear(context, cfg)
+        _existing = [c.lower() for c in codes] + [str(c).lower() for c in cfg["auto_codes"]()]
+        if new.lower() in _existing or len(codes) >= MC_MAX_CODES:
+            await _show()
+            return
+        codes.append(new)
+        cfg["set_codes"](codes)
+        await _shtx_notify(
+            context.bot,
+            f"🧾 إضافة كود {cfg['title']} يدوي: {new}\n"
+            f"الوضع اليدوي حالياً: {'🟢 مفعّل' if cfg['get_mode']() else '⚪ متوقف'}\n"
+            f"👤 الأدمن: {admin_id}"
+        )
+        await _show()
+        return
+
+    if action.startswith("del_"):
+        h = action[len("del_"):]
+        code = next((c for c in codes if _mc_h(c) == h), None)
+        if code is None:
+            await _show()
+            return
+        warn = ""
+        if cfg["get_mode"]() and len(codes) == 1:
+            warn = "\n\n⚠️ هاد آخر كود: رح يتوقف الوضع اليدوي تلقائياً ويرجع التحقق التلقائي."
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ احذف", callback_data=f"admin_{pfx}_delok_{h}"),
+            InlineKeyboardButton("❌ إلغاء", callback_data=f"admin_{pfx}_menu"),
+        ]])
+        await _safe_edit_message(query, f"🗑 حذف الكود اليدوي؟\n{code}{warn}", reply_markup=kb)
+        return
+
+    if action.startswith("delok_"):
+        h = action[len("delok_"):]
+        code = next((c for c in codes if _mc_h(c) == h), None)
+        if code is not None:
+            codes.remove(code)
+            cfg["set_codes"](codes)
+            extra = ""
+            if not codes and cfg["get_mode"]():
+                cfg["set_mode"](False)
+                extra = "\n⛔ توقف الوضع اليدوي تلقائياً (ما بقي أي كود)."
+            await _shtx_notify(context.bot, f"🧾 حذف كود {cfg['title']} يدوي: {code}{extra}\n👤 الأدمن: {admin_id}")
+        await _show()
+        return
+
+
+async def _handle_manual_code_text(update, context, text, key):
+    """خطوات الإدخال النصي للكود اليدوي. يرجع True دائماً (يستهلك الرسالة)."""
+    cfg = _mc_cfg(key)
+    pfx = cfg["pfx"]
+    step = context.user_data.get(f"admin_{pfx}_step")
+    admin_id = update.effective_user.id
+    msg = update.message
+
+    if not shtx_user_allowed(admin_id):
+        _mc_clear(context, cfg)
+        await msg.reply_text("⛔ غير مصرّح لك بهالإجراء.", reply_markup=main_menu(admin_id))
+        return True
+
+    if step == "code_await":
+        try:
+            new = cfg["validate"](text)
+        except ValueError as exc:
+            await msg.reply_text(f"❌ {exc}\nجرب مرة تانية أو اضغط تراجع:", reply_markup=cancel_keyboard())
+            return True
+        if new.lower() in [c.lower() for c in cfg["get_codes"]()]:
+            await msg.reply_text("ℹ️ هالكود موجود أصلاً بالقائمة. ابعت كود تاني أو اضغط تراجع.", reply_markup=cancel_keyboard())
+            return True
+        if new.lower() in [str(c).lower() for c in cfg["auto_codes"]()]:
+            await msg.reply_text(
+                f"ℹ️ هالكود هو كود {cfg['title']} العادي (التلقائي). ابعت كود مختلف أو اضغط تراجع.",
+                reply_markup=cancel_keyboard()
+            )
+            return True
+
+        context.user_data.update({f"admin_{pfx}_step": "code_confirm", f"admin_{pfx}_new": new})
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ تأكيد", callback_data=f"admin_{pfx}_ok"),
+            InlineKeyboardButton("❌ إلغاء", callback_data=f"admin_{pfx}_menu"),
+        ]])
+        await msg.reply_text(
+            f"➕ إضافة كود {cfg['title']} يدوي:\n{new}\n\n"
+            "ℹ️ هالكود ما بيظهر للزبائن إلا لما تفعّل «الوضع اليدوي».\n"
+            "كل شحنة عليه رح توصل لقناة الشحن مع أزرار قبول / رفض.",
+            reply_markup=kb
+        )
+        return True
+
+    _mc_clear(context, cfg)
+    return True
+
+
+async def admin_wallets_menu_callback(update, context):
+    """زر لوحة الأدمن «إدارة المحافظ»: إدارة شام كاش + أكواد Syriatel + أكواد الشام كاش."""
+    query = update.callback_query
+    await query.answer()
+
+    if query.from_user.id not in ADMIN_IDS:
+        return
+
+    sham_mark = await _sham_code_mark()
+    B = InlineKeyboardButton
+    kb = InlineKeyboardMarkup([
+        [B("💳 إدارة شام كاش", callback_data="shtx_menu")],
+        [B("📞 إدارة أكواد Syriatel", callback_data="admin_sy_menu")],
+        [B(f"{sham_mark} إدارة أكواد الشام كاش", callback_data="shcode:menu")],
+        [B("🧾 التشييك اليدوي — Syriatel", callback_data="admin_smc_menu")],
+        [B("🧾 التشييك اليدوي — Sham Cash", callback_data="admin_hmc_menu")],
+        [B("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
+    ])
+    await _safe_edit_message(query, "👛 إدارة المحافظ\n\nاختر القسم:", reply_markup=kb)
 
 
 # ============================
@@ -6436,6 +8927,10 @@ async def _shtx_menu_view():
     enabled = sham_tx.is_enabled()
     pin_set = sham_tx.has_pin()
     unknown = sham_tx.count_unknown()
+    try:
+        autowd_mark = "✅" if await asyncio.to_thread(get_auto_withdraw) else "⛔"
+    except Exception:
+        autowd_mark = "⚪"
 
     try:
         balances = await asyncio.to_thread(sham_tx.fetch_balances)
@@ -6455,7 +8950,7 @@ async def _shtx_menu_view():
         )
 
     text = (
-        "💸 تحويل Sham Cash من حساب البوت\n\n"
+        "💳 إدارة شام كاش\n\n"
         f"🔘 الحالة: {'🟢 مفعّلة' if enabled else '⚪ متوقفة'}\n"
         f"🔐 رمز التحويل: {'✅ مضبوط' if pin_set else '❌ غير مضبوط (اضبطه أولاً)'}\n"
         f"💰 رصيد الحساب: {balance_line}\n\n"
@@ -6468,7 +8963,7 @@ async def _shtx_menu_view():
     keyboard = [
         [InlineKeyboardButton("➕ تحويل جديد", callback_data="shtx_new")],
         [
-            InlineKeyboardButton("🕘 آخر التحويلات", callback_data="shtx_hist"),
+            InlineKeyboardButton("🕘 آخر التحويلات", callback_data="shtx_last"),
             InlineKeyboardButton(f"⚠️ غير المؤكدة ({unknown})" if unknown else "⚠️ غير المؤكدة", callback_data="shtx_unk"),
         ],
         [
@@ -6478,6 +8973,7 @@ async def _shtx_menu_view():
         [
             InlineKeyboardButton("⛔ إيقاف فوري" if enabled else "🟢 تفعيل", callback_data="shtx_off" if enabled else "shtx_on"),
         ],
+        [InlineKeyboardButton(f"🤖 السحب التلقائي {autowd_mark}", callback_data="admin_autowd_menu")],
         [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
     ]
 
@@ -6504,7 +9000,188 @@ async def _shtx_prompt_pin(message, why):
     )
 
 
-def _shtx_preview_text(req):
+# ============================
+# 🛑 إيقاف / تشغيل البوت بالكامل (وضع الصيانة)
+# يُخزَّن بجدول settings بمفتاح bot_enabled ("0" = متوقف للصيانة).
+# الأدمن غير خاضعين — يستطيعون فتح اللوحة وتشغيل البوت من جديد.
+# ============================
+_BOT_MAINT_LOG = logging.getLogger("bot_maintenance")
+_MAINT_NOTICE_TS = {}  # user_id -> آخر مرة أرسلنا له رسالة الصيانة
+BOT_MAINTENANCE_TEXT = (
+    "🚧 البوت حالياً بحالة صيانة.\n"
+    "يرجى المحاولة لاحقاً.\n\n"
+    "شكراً لتفهّمك."
+)
+
+
+def is_bot_enabled() -> bool:
+    """True = البوت يعمل للزبائن. عند أي خطأ نفضّل استمرار الخدمة (True)."""
+    try:
+        from database import _db as _settings_db
+        with _settings_db() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                ("bot_enabled",),
+            ).fetchone()
+        if row is None:
+            return True
+        return str(row[0] if not isinstance(row, dict) else row.get("value", "1")) != "0"
+    except Exception:
+        _BOT_MAINT_LOG.exception("failed to read bot_enabled")
+        return True
+
+
+def set_bot_enabled(enabled: bool) -> bool:
+    """يفعّل أو يوقف البوت للزبائن. يرجع الحالة النهائية."""
+    from database import _db as _settings_db
+    with _settings_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            ("bot_enabled", "1" if enabled else "0"),
+        )
+    return bool(enabled)
+
+
+# ============================
+# 🚫 حظر اللاعبين (يُحفظ بملف JSON بجانب البوت، ولا يعتمد على قاعدة البيانات)
+# ============================
+BANNED_FILE = os.getenv("BANNED_USERS_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "banned_users.json"
+)
+_BANNED = {}          # user_id -> {"at": "...", "by": admin_id}
+_BAN_NOTICE_TS = {}   # user_id -> آخر مرة أرسلنا له رسالة الحظر (لمنع التكرار)
+
+
+def _banned_load():
+    try:
+        with open(BANNED_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        _BANNED.clear()
+        for k, v in (data or {}).items():
+            _BANNED[int(k)] = v if isinstance(v, dict) else {}
+    except FileNotFoundError:
+        pass
+    except Exception:
+        logging.getLogger("ban").exception("failed to load banned users file")
+
+
+def _banned_save():
+    """كتابة ذرّية: ملف مؤقت ثم استبدال، حتى لا يتلف الملف عند انقطاع مفاجئ."""
+    tmp = BANNED_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({str(k): v for k, v in _BANNED.items()}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, BANNED_FILE)
+
+
+def is_banned(user_id) -> bool:
+    try:
+        return int(user_id) in _BANNED
+    except (TypeError, ValueError):
+        return False
+
+
+def ban_user(user_id: int, by: int) -> bool:
+    """يرجع True إذا حُظر الآن، False إذا كان محظوراً أصلاً."""
+    user_id = int(user_id)
+    if user_id in _BANNED:
+        return False
+    _BANNED[user_id] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "by": int(by)}
+    _banned_save()
+    return True
+
+
+def unban_user(user_id: int) -> bool:
+    """يرجع True إذا أُلغي حظره الآن، False إذا لم يكن محظوراً."""
+    user_id = int(user_id)
+    if user_id not in _BANNED:
+        return False
+    _BANNED.pop(user_id, None)
+    _banned_save()
+    return True
+
+
+_banned_load()
+
+
+async def ban_gate(update, context):
+    """
+    بوابة تسبق كل المعالجات (group=-2):
+      1) وضع الصيانة (البوت متوقف بالكامل للزبائن)
+      2) اللاعبون المحظورون
+    الأدمن لا يتأثرون أبداً.
+    """
+    user = update.effective_user
+    if user is None or user.id in ADMIN_IDS:
+        return
+
+    # --- وضع الصيانة ---
+    try:
+        enabled = is_bot_enabled()
+    except Exception:
+        enabled = True
+    if not enabled:
+        msg = BOT_MAINTENANCE_TEXT
+        try:
+            if update.callback_query is not None:
+                await update.callback_query.answer(msg, show_alert=True)
+            elif update.effective_message is not None:
+                now = time.time()
+                if now - _MAINT_NOTICE_TS.get(user.id, 0) > 60:
+                    _MAINT_NOTICE_TS[user.id] = now
+                    await update.effective_message.reply_text(msg)
+        except Exception:
+            pass
+        raise ApplicationHandlerStop
+
+    # --- الحظر ---
+    if not is_banned(user.id):
+        return
+
+    text = "⛔ تم حظر حسابك من استخدام البوت.\nللاستفسار تواصل مع الإدارة."
+    try:
+        if update.callback_query is not None:
+            await update.callback_query.answer(text, show_alert=True)
+        elif update.effective_message is not None:
+            now = time.time()
+            if now - _BAN_NOTICE_TS.get(user.id, 0) > 60:
+                _BAN_NOTICE_TS[user.id] = now
+                await update.effective_message.reply_text(text)
+    except Exception:
+        pass
+    raise ApplicationHandlerStop
+
+
+def _row_get(row, *keys):
+    """أول حقل غير فارغ من صف (dict أو sqlite Row) حسب قائمة أسماء محتملة."""
+    for k in keys:
+        try:
+            v = row[k]
+        except (KeyError, IndexError, TypeError):
+            continue
+        if v not in (None, ""):
+            return v
+    return None
+
+
+_SHAM_NAME_CACHE = {}
+
+
+async def _sham_name_cached(addr):
+    """اسم صاحب حساب الشام مع كاش بالذاكرة (لا نكرر الاستعلام لنفس الكود)."""
+    if addr in _SHAM_NAME_CACHE:
+        return _SHAM_NAME_CACHE[addr]
+    try:
+        name, _acct_no = await asyncio.wait_for(
+            asyncio.to_thread(_sham_account_lookup, addr), timeout=8
+        )
+    except Exception:
+        name = None
+    if name:
+        _SHAM_NAME_CACHE[addr] = name
+    return name
+
+
+def _shtx_preview_text(req, name=None):
     currency = req["currency"]
     amount = Decimal(req["amount"])
     _single, daily = sham_tx.get_limits(currency)
@@ -6514,6 +9191,7 @@ def _shtx_preview_text(req):
         "🧾 مراجعة التحويل — راجع بدقة، لا يمكن التراجع بعد التنفيذ\n\n"
         "📤 من: حساب البوت\n"
         f"📥 إلى:\n{req['to_address']}\n"
+        + (f"👤 اسم المستلم: {name}\n" if name else "") +
         f"💰 المبلغ: {_shtx_money(amount, currency)}\n"
         f"📝 الملاحظة: {req['note'] or '—'}\n"
         f"🔖 المرجع: {req['ref']} (يُضاف تلقائياً لملاحظة التحويل)\n"
@@ -6539,7 +9217,7 @@ async def _shtx_show_preview(message, user_id, context, flow, note):
         ]
     ])
 
-    await message.reply_text(_shtx_preview_text(req), reply_markup=keyboard)
+    await message.reply_text(_shtx_preview_text(req, flow.get("name")), reply_markup=keyboard)
 
 
 async def _shtx_execute_send(bot, message, user_id, actor, request_id):
@@ -6716,8 +9394,27 @@ async def shtx_handle_text(update, context, text):
             return True
 
         flow["step"] = "cur"
+
+        # اسم صاحب حساب الشام (قراءة فقط عبر apisyria). عند الفشل نحذّر ولا نعطّل التحويل.
+        try:
+            name, _acct_no = await asyncio.wait_for(
+                asyncio.to_thread(_sham_account_lookup, flow["addr"]), timeout=10
+            )
+        except Exception:
+            name = None
+        flow["name"] = name
+        name_line = (
+            f"👤 اسم صاحب الحساب: {name}"
+            if name else
+            "⚠️ تعذّر جلب اسم صاحب الحساب — تأكد من الكود قبل المتابعة."
+        )
+
         buttons = [[InlineKeyboardButton(_SHTX_CUR_LABEL[c], callback_data=f"shtx_cur_{c}") for c in sham_tx.SUPPORTED_CURRENCIES]]
-        await message.reply_text(f"📥 المستلم:\n{flow['addr']}\n\nاختر العملة:", reply_markup=InlineKeyboardMarkup(buttons))
+        buttons.append([InlineKeyboardButton("❌ إلغاء", callback_data="shtx_menu")])
+        await message.reply_text(
+            f"📥 المستلم:\n{flow['addr']}\n{name_line}\n\nاختر العملة:",
+            reply_markup=InlineKeyboardMarkup(buttons)
+        )
         return True
 
     if step == "cur":
@@ -6746,12 +9443,7 @@ async def shtx_handle_text(update, context, text):
             return True
 
         flow["amount"] = str(amount)
-        flow["step"] = "note"
-        await message.reply_text(
-            f"💰 المبلغ: {_shtx_money(amount, currency)}\n\n"
-            f"📝 أرسل ملاحظة تظهر للمستلم (حتى {SHTX_NOTE_MAX} حرفاً) أو اضغط تخطي:",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ تخطي", callback_data="shtx_skip")]])
-        )
+        await _shtx_show_preview(message, user_id, context, flow, "")
         return True
 
     if step == "note":
@@ -6920,20 +9612,47 @@ async def shtx_callback(update, context):
         await _shtx_prompt_pin(message, "تأكيد التحويل")
         return
 
+    if data == "shtx_last":
+        await _safe_edit_message(
+            query,
+            "🕘 آخر التحويلات\n\nاختر نوع التحويلات:",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📥 التحويلات الواردة", callback_data="shamlog:all:0:1")],
+                [InlineKeyboardButton("📤 التحويلات الصادرة", callback_data="shtx_hist")],
+                [InlineKeyboardButton("⬅️ رجوع", callback_data="shtx_menu")],
+            ]),
+        )
+        return
+
     if data == "shtx_hist":
         rows = await asyncio.to_thread(sham_tx.recent_transfers, 10)
-        icons = {"sent": "✅", "failed": "❌", "unknown": "⚠️", "sending": "⏳"}
+        status_text = {"sent": "✅ تم", "failed": "❌ فشل", "unknown": "⚠️ غير مؤكد", "sending": "⏳ قيد الإرسال"}
+        LRM, LRI, PDI = "\u200e", "\u2066", "\u2069"
 
         if not rows:
             body = "لا توجد تحويلات بعد."
         else:
-            body = "\n".join(
-                f"{icons.get(r['status'], '•')} #{r['id']} | {_shtx_money(Decimal(r['amount']), r['currency'])} | "
-                f"{_shtx_short(r['to_address'])} | {r['ref']}"
-                for r in rows
-            )
+            names = await asyncio.gather(*[_sham_name_cached(r["to_address"]) for r in rows])
+            blocks = []
+            for r, name in zip(rows, names):
+                when = _row_get(r, "created_at", "updated_at", "sent_at", "time", "date")
+                block = []
+                if when:
+                    block.append(f"🕒 {LRI}{str(when).replace('T', ' ')[:16]}{PDI}")
+                block.append(
+                    f"{LRM}{status_text.get(r['status'], '•')}  ·  "
+                    f"{_shtx_money(Decimal(r['amount']), r['currency'])}"
+                )
+                block.append(f"👤 {name}" if name else f"💳 {_shtx_short(r['to_address'])}")
+                block.append(f"🔖 رقم العملية: {r['ref']}")
+                blocks.append("\n".join(block))
+            body = "\n━━━━━━━━━━━━━━\n".join(blocks)
 
-        await _safe_edit_message(query, f"🕘 آخر التحويلات\n\n{body}", reply_markup=_shtx_back_markup())
+        await _safe_edit_message(
+            query,
+            f"📤 التحويلات الصادرة (آخر 10)\n\n{body}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ رجوع", callback_data="shtx_last")]]),
+        )
         return
 
     if data == "shtx_unk":
@@ -7309,6 +10028,18 @@ def build_offers_text(viewer_id=None):
 async def menu_handler(update, context):
     user_id = update.effective_user.id
     text = update.message.text
+
+    # 🎡 إشارة «خلص اللف» من واجهة العجلة (sendData): ما منثق بمحتواها أبداً، بس منبعت
+    # رسالة النتيجة المخزّنة بالسيرفر ونرجّع قائمة البوت.
+    if update.message.web_app_data:
+        await _flush_spin_notice(context.bot, user_id)
+        return
+
+    # زر الرجوع من شاشة العجلة: إذا في رسالة نتيجة مخزّنة بتنبعت فوراً (وبترجّع القائمة)
+    if text == "🔙 القائمة الرئيسية":
+        if not await _flush_spin_notice(context.bot, user_id):
+            await update.message.reply_text("↩️ القائمة الرئيسية", reply_markup=main_menu(user_id))
+        return
     
 
     # ============================
@@ -7354,6 +10085,19 @@ async def menu_handler(update, context):
         return
 
     # ======================================================
+    # 🔌 طريقة شحن/سحب أوقفها الأدمن أثناء إدخال الزبون لبياناته (قبل التحويل فقط)
+    # ======================================================
+    if user_id not in ADMIN_IDS:
+        _pm_block = _pending_method_block(context.user_data)
+        if _pm_block:
+            context.user_data.clear()
+            await update.message.reply_text(
+                _method_stopped_text(*_pm_block),
+                reply_markup=main_menu(user_id)
+            )
+            return
+
+    # ======================================================
     # 💸 خطوات تحويل Sham Cash (إدخال عنوان/مبلغ/ملاحظة/رمز) — للأدمن فقط
     # ======================================================
     if user_id in ADMIN_IDS and context.user_data.get("shtx"):
@@ -7363,7 +10107,7 @@ async def menu_handler(update, context):
     # ======================================================
     # 📣✉️ الرسالة الجماعية / الفردية — للأدمن فقط
     # ======================================================
-    if user_id in ADMIN_IDS and (context.user_data.get("admin_bc_step") or context.user_data.get("admin_dm_step") or context.user_data.get("admin_report_step") or context.user_data.get("admin_pl_step") or context.user_data.get("admin_shcode_step") or context.user_data.get("admin_wdfee_step") or context.user_data.get("admin_sy_step")):
+    if user_id in ADMIN_IDS and (context.user_data.get("admin_bc_step") or context.user_data.get("admin_dm_step") or context.user_data.get("admin_report_step") or context.user_data.get("admin_pl_step") or context.user_data.get("admin_shcode_step") or context.user_data.get("admin_wdfee_step") or context.user_data.get("admin_sy_step") or context.user_data.get("admin_smc_step") or context.user_data.get("admin_hmc_step")):
         if await handle_admin_message_flows(update, context, text):
             return
 
@@ -7508,6 +10252,25 @@ async def menu_handler(update, context):
 
         await update.message.reply_text(f"✅ تم تغيير قيمة البونص الترحيبي إلى: {new_amount:,} {CURRENCY_LABEL}")
         return
+    if context.user_data.get("admin_step") == "set_welcome_recharge_percent":
+        try:
+            new_pct = float(text.replace("%", "").strip())
+        except ValueError:
+            await update.message.reply_text("❌ أرسل رقماً فقط (مثال: 10 لتعني 10%):")
+            return
+        if not (0 < new_pct <= 100):
+            await update.message.reply_text("❌ النسبة لازم تكون أكبر من 0 وأقل من أو تساوي 100:")
+            return
+
+        pct_on, _ = get_welcome_recharge_config()
+        set_welcome_recharge_config(pct_on, new_pct)
+        context.user_data.pop("admin_step", None)
+
+        await update.message.reply_text(
+            f"✅ تم تغيير نسبة بونص أول شحن إلى: {new_pct:g}%"
+            + ("" if pct_on else "\n⚠️ النسبة حالياً متوقفة — فعّلها من: لوحة الأدمن ← البونص الترحيبي.")
+        )
+        return
     # ======================================================
     # 🎁 تعديل نسبة بونص إحدى طرق الشحن
     # ======================================================
@@ -7523,7 +10286,7 @@ async def menu_handler(update, context):
             )
             return
 
-        if new_percent < 0 or new_percent > 100:
+        if not math.isfinite(new_percent) or new_percent < 0 or new_percent > 100:
             await update.message.reply_text(
                 "❌ النسبة يجب أن تكون بين 0 و 100."
             )
@@ -7594,7 +10357,7 @@ async def menu_handler(update, context):
             )
             return
 
-        if new_percent < 0 or new_percent > 100:
+        if not math.isfinite(new_percent) or new_percent < 0 or new_percent > 100:
             await update.message.reply_text(
                 "❌ النسبة يجب أن تكون بين 0 و 100."
             )
@@ -7738,7 +10501,7 @@ async def menu_handler(update, context):
             )
             return
 
-        if new_percent < 0 or new_percent > 100:
+        if not math.isfinite(new_percent) or new_percent < 0 or new_percent > 100:
             await update.message.reply_text(
                 "❌ النسبة يجب أن تكون بين 0 و 100."
             )
@@ -8257,6 +11020,8 @@ async def menu_handler(update, context):
         )
         if result.get("coupon_percent"):
             bonus_text += f"\n🎟️ يشمل كوبون عجلة الحظ: +{result['coupon_percent']}%"
+        if result.get("welcome_percent"):
+            bonus_text += f"\n🎁 يشمل بونص أول شحن: +{result['welcome_percent']:g}%"
 
         # ==========================================
         # رسالة للأدمن
@@ -8316,10 +11081,12 @@ async def menu_handler(update, context):
         notice_flag = " 🔴" if any_service_notice_active() else ""
 
         sham_mark = await _sham_code_mark()
-        keyboard = _admin_panel_keyboard(rate, usd_rate, notice_flag, sham_mark)
+        bot_on = await asyncio.to_thread(is_bot_enabled)
+        keyboard = _admin_panel_keyboard(rate, usd_rate, notice_flag, sham_mark, bot_on=bot_on)
 
+        status = "✅ يعمل للزبائن" if bot_on else "🛑 متوقف (صيانة) — الزبائن لا يستطيعون استخدامه"
         await update.message.reply_text(
-            "🛠️ لوحة تحكم الأدمن",
+            f"🛠️ لوحة تحكم الأدمن\n\nحالة البوت: {status}",
             reply_markup=keyboard
         )
 
@@ -8396,11 +11163,13 @@ async def menu_handler(update, context):
         await update.message.reply_text("⏳ جاري شحن حسابك...", reply_markup=main_menu(user_id))
 
         nps_amount = ls_to_nps(amount)
+        _cashier_before = _cashier_balance()
         success = deposit_to_player(player.get("playerId"), nps_amount, comment="Charge from bot wallet")
 
         if success:
             update_balance(user_id, -amount)
             log_ichancy_transaction(user_id, "in", nps_amount)
+            await log_cashier_op(context.bot, "in", user_id, amount, user["balance"], user["balance"] - amount, _cashier_before)
             await update.message.reply_text(
                 f"✅ تم شحن حسابك في Ichancy بنجاح!\n"
                 f"💰 المبلغ المشحون: {amount:,} {CURRENCY_LABEL}\n"
@@ -8512,6 +11281,7 @@ async def menu_handler(update, context):
             reply_markup=main_menu(user_id)
         )
 
+        _cashier_before = _cashier_balance()
         api_success = withdraw_from_player(
             player_id,
             requested_nps,
@@ -8531,6 +11301,7 @@ async def menu_handler(update, context):
 
     # جلب الرصيد الجديد من قاعدة البيانات
         updated_user = get_user(user_id)
+        await log_cashier_op(context.bot, "out", user_id, amount, updated_user['balance'] - amount, updated_user['balance'], _cashier_before)
 
         await update.message.reply_text(
             f"✅ تم السحب من iChancy بنجاح!\n\n"
@@ -8576,8 +11347,8 @@ async def menu_handler(update, context):
     if context.user_data.get("ichancy_step") == "username":
         base_username = text.strip()
 
-        if not base_username.endswith("@lacassa-bot1"):
-            ichancy_username = f"{base_username}@lacassa-bot1"
+        if not base_username.endswith("@samer_robert"):
+            ichancy_username = f"{base_username}@samer_robert"
         else:
             ichancy_username = base_username
 
@@ -8616,8 +11387,13 @@ async def menu_handler(update, context):
             if bonus > 0:
                 msg += f"🎁 **هدية ترحيبية:** تم إضافة **{bonus:,}** {CURRENCY_LABEL} إلى رصيدك!\n"
 
+            if bonus > 0:
+                msg += f"💰 **تم منحك بونص ترحيبي يقيمة :** {current_balance:,} {CURRENCY_LABEL}\n\n"
+            else:
+                # وضع «نسبة على أول شحن»: نعلن للزبون الجديد عن البونص
+                msg += _welcome_offer_text(user_id) + "\n"
+
             msg += (
-                f"💰 **تم منحك بونص ترحيبي يقيمة :** {current_balance:,} {CURRENCY_LABEL}\n\n"
                 f"⚠️ احتفظ بالمعلومات جيدًا.\n"
                 f"🌐 الموقع: https://www.ichancy100.com\n"
                 f"🌐 الموقع: https://www.ichancy200.com"
@@ -8631,12 +11407,22 @@ async def menu_handler(update, context):
 
             user_info = update.effective_user
             user_display = f"@{user_info.username}" if user_info.username else user_info.first_name
+            _wpct = get_welcome_recharge_offer(user_id) if bonus <= 0 else 0
+            if bonus > 0:
+                _bonus_line = f"🎁 البونص الممنوح: {bonus:,} {CURRENCY_LABEL}"
+            elif _wpct > 0:
+                _bonus_line = (
+                    f"🎁 هذا الزبون إله بونص ترحيبي {_wpct:g}% على أول شحنة "
+                    f"(لأنه أنشأ حساب جديد) — بينضاف تلقائياً عند أول شحن."
+                )
+            else:
+                _bonus_line = f"🎁 البونص الممنوح: {bonus:,} {CURRENCY_LABEL}"
             await notify_admins(
                 context.bot,
                 f"🧾 حساب Ichancy جديد تم إنشاؤه تلقائياً\n"
                 f"👤 {user_display} | 🆔 {user_id}\n"
                 f"🔑 {ichancy_username}\n"
-                f"🎁 البونص الممنوح: {bonus:,} {CURRENCY_LABEL}"
+                f"{_bonus_line}"
             )
         else:
             await update.message.reply_text(
@@ -8652,16 +11438,18 @@ async def menu_handler(update, context):
     if context.user_data.get("recharge_step") == "usdt_amount":
         try:
             usdt_amount = float(text.replace(",", "."))
-            if usdt_amount <= 0:
+            if not math.isfinite(usdt_amount) or usdt_amount <= 0:
                 raise ValueError
-        except:
+        except ValueError:
             await update.message.reply_text("❌ أرسل مبلغاً صحيحاً بالدولار (مثال: 10 أو 10.5)", reply_markup=cancel_keyboard())
             return
         rate = get_usdt_rate()
         ls_amount = int(usdt_amount * rate)
         usdt_bonus_percent = get_bonus_percent("usdt")
         bonus = int(ls_amount * usdt_bonus_percent)
-        total_ls = ls_amount + bonus
+        _welcome_pct = get_welcome_recharge_offer(user_id)
+        welcome_bonus = int(ls_amount * _welcome_pct / 100) if _welcome_pct > 0 else 0
+        total_ls = ls_amount + bonus + welcome_bonus
         context.user_data["recharge_usdt_amount"] = usdt_amount
         context.user_data["recharge_ls_amount"] = ls_amount
         context.user_data["recharge_step"] = "usdt_txid"
@@ -8670,7 +11458,8 @@ async def menu_handler(update, context):
             f"💱 سعر الصرف: 1 USDT = {rate:,} ل.س\n"
             f"💰 يعادل: {ls_amount:,} ل.س\n"
             f"🎁 بونص {usdt_bonus_percent * 100:.0f}%: +{bonus:,} ل.س\n"
-            f"💵 الإجمالي الذي سيُضاف: {total_ls:,} ل.س\n\n"
+            + (f"🎁 بونص ترحيبي {_welcome_pct:g}% (أول شحنة): +{welcome_bonus:,} ل.س\n" if welcome_bonus > 0 else "")
+            + f"💵 الإجمالي الذي سيُضاف: {total_ls:,} ل.س\n\n"
             "📌 الآن أرسل هاش (Hash) عملية التحويل من محفظتك:",
             reply_markup=cancel_keyboard()
         )
@@ -8784,8 +11573,20 @@ async def menu_handler(update, context):
         context.user_data["manual_ls_amount"] = ls_amount
         context.user_data["manual_amount_text"] = shown
 
-        if method == "Syriatel Cash":
-            _codes = _syriatel_codes()
+        _mc_mode = bool(context.user_data.get("recharge_manual_code_mode"))
+        if method == "Syriatel Cash" or (method == "Sham Cash" and _mc_mode):
+            if _mc_mode:
+                _codes = get_sy_manual_codes() if method == "Syriatel Cash" else get_sh_manual_codes()
+                if not _codes:
+                    context.user_data.clear()
+                    await update.message.reply_text(
+                        "⌛ تغيّر الكود المعروض. ابدأ عملية الشحن من جديد.",
+                        reply_markup=main_menu(user_id)
+                    )
+                    return
+            else:
+                _codes = _syriatel_codes()
+            context.user_data["manual_codes_list"] = list(_codes)
             if len(_codes) > 1:
                 context.user_data["recharge_step"] = "manual_code"
                 kb = InlineKeyboardMarkup(
@@ -8894,7 +11695,8 @@ async def menu_handler(update, context):
     # =====================================================
 
         _mk = _bonus_key_for_method(method)
-        if _mk in ("syriatel", "shamcash") and await asyncio.to_thread(get_manual_check, _mk):
+        _manual_code_mode = bool(method in ("Syriatel Cash", "Sham Cash") and context.user_data.get("recharge_manual_code_mode"))
+        if _manual_code_mode or (_mk in ("syriatel", "shamcash") and await asyncio.to_thread(get_manual_check, _mk)):
             context.user_data["manual_txid"] = txid
             context.user_data["recharge_step"] = "manual_amount"
 
@@ -9155,6 +11957,8 @@ async def menu_handler(update, context):
         )
         if result.get("coupon_percent"):
             bonus_text += f"\n🎟️ يشمل كوبون عجلة الحظ: +{result['coupon_percent']}%"
+        if result.get("welcome_percent"):
+            bonus_text += f"\n🎁 يشمل بونص أول شحن: +{result['welcome_percent']:g}%"
 
     # =====================================================
     # رسالة للمستخدم
@@ -9394,7 +12198,7 @@ async def menu_handler(update, context):
     elif context.user_data.get("state") == "gift_user_id":
         try:
             target_id = int(text)
-        except:
+        except ValueError:
             await update.message.reply_text("❌ الرجاء ارسال رقم معرف صحيح", reply_markup=cancel_keyboard())
             return
 
@@ -9427,7 +12231,7 @@ async def menu_handler(update, context):
     elif context.user_data.get("state") == "gift_amount":
         try:
             amount = int(text)
-        except:
+        except ValueError:
             await update.message.reply_text("❌ ارسل رقم صحيح", reply_markup=cancel_keyboard())
             return
 
@@ -9567,11 +12371,16 @@ async def menu_handler(update, context):
             pct = bonus_percents.get(key, 0.0)
             return f" (+{pct * 100:.0f}%)" if pct > 0 else ""
 
+        _pm_off = get_disabled_methods()
+
+        def _sfx(code, bonus_key):
+            return " ⛔ متوقف" if ("recharge", code) in _pm_off else _bonus_suffix(bonus_key)
+
         keyboard = [
-            [InlineKeyboardButton(f"🟢 Syriatel Cash{_bonus_suffix('syriatel')}", callback_data="syriatel_cash")],
-            [InlineKeyboardButton(f"💰 عملات ومحافظ رقمية (USDT){_bonus_suffix('usdt')}", callback_data="crypto")],
-            [InlineKeyboardButton(f"⚡ Sham Cash (ل.س){_bonus_suffix('shamcash')}", callback_data="sham_cash")],
-            [InlineKeyboardButton(f"⚡ Sham Cash (دولار $){_bonus_suffix('shamcash')}", callback_data="sham_cash_usd")],
+            [InlineKeyboardButton(f"🟢 Syriatel Cash{_sfx('syriatel_cash', 'syriatel')}", callback_data="syriatel_cash")],
+            [InlineKeyboardButton(f"💰 عملات ومحافظ رقمية (USDT){_sfx('crypto', 'usdt')}", callback_data="crypto")],
+            [InlineKeyboardButton(f"⚡ Sham Cash (ل.س){_sfx('sham_cash', 'shamcash')}", callback_data="sham_cash")],
+            [InlineKeyboardButton(f"⚡ Sham Cash (دولار $){_sfx('sham_cash_usd', 'shamcash')}", callback_data="sham_cash_usd")],
             [InlineKeyboardButton("⬅️ القائمة الرئيسية", callback_data="back_to_menu")]
         ]
         await update.message.reply_text("اختر أحد طرق الشحن:", reply_markup=InlineKeyboardMarkup(keyboard))
@@ -9585,10 +12394,15 @@ async def menu_handler(update, context):
             return
 
         _notice, _example = _fee_notice(get_withdraw_fee_percent(user_id))
+        _pm_off = get_disabled_methods()
+
+        def _wd_mark(code):
+            return " ⛔" if ("withdraw", code) in _pm_off else ""
+
         keyboard = [
-            [InlineKeyboardButton("🟢 Syriatel Cash", callback_data="wd_syriatel"),
-             InlineKeyboardButton("⚡ Sham Cash", callback_data="wd_sham")],
-            [InlineKeyboardButton("💰 USDT", callback_data="wd_usdt")],
+            [InlineKeyboardButton(f"🟢 Syriatel Cash{_wd_mark('wd_syriatel')}", callback_data="wd_syriatel"),
+             InlineKeyboardButton(f"⚡ Sham Cash{_wd_mark('wd_sham')}", callback_data="wd_sham")],
+            [InlineKeyboardButton(f"💰 USDT{_wd_mark('wd_usdt')}", callback_data="wd_usdt")],
             [InlineKeyboardButton("⬅️ القائمة الرئيسية", callback_data="back_to_menu")]
         ]
         await update.message.reply_text(
@@ -9684,8 +12498,9 @@ async def menu_handler(update, context):
 
         await update.message.reply_text(
             "🧾 حساب Ichancy\n\n"
+            "🧾 رجاءً أدخل اسم الحساب باللغة الإنكليزية\n\n"
             "✏️ أرسل اسم المستخدم المطلوب فقط\n"
-            "(بدون @lacassa-bot1 — سيضاف تلقائياً):",
+            "(بدون @samer_robert — سيضاف تلقائياً):",
             reply_markup=cancel_keyboard()
         )
 
@@ -9753,13 +12568,21 @@ async def menu_handler(update, context):
                         update_balance(user_id, amount)
                         log_bonus_event(user_id, "spin", amount)
 
-                        # ملاحظة: لا نرسل نص النتيجة بالشات هون عمداً — النتيجة
-                        # تنكشف فقط جوا واجهة العجلة بعد ما يلف المستخدم، حتى ما
-                        # تنحرق المفاجأة قبل فتح الصفحة.
+                        # ملاحظة: لا نرسل نص النتيجة بالشات فوراً عمداً — النتيجة
+                        # تنكشف أولاً جوا واجهة العجلة بعد ما يلف المستخدم، حتى ما
+                        # تنحرق المفاجأة؛ ثم تصله رسالة تأكيد بالشات (مؤجلة، كما بالكوبونات).
 
                         user_info = update.effective_user
                         user_display = f"@{user_info.username}" if user_info.username else user_info.first_name
                         await notify_deposits(context.bot, f"🎡 جائزة عجلة\n👤 {user_display} | 🆔 {user_id}\n💰 {amount:,} {CURRENCY_LABEL} ({label})")
+
+                        try:
+                            _schedule_spin_notice(
+                                context.bot, user_id,
+                                f"🎉 مبروك! تم إضافة {amount:,} {CURRENCY_LABEL} لرصيد حسابك في البوت 💰"
+                            )
+                        except Exception as exc:
+                            print(f"⚠️ تعذر جدولة رسالة جائزة العجلة: {exc}")
 
                     elif prize_type in SPIN_PERCENT_PRIZE_TYPES and amount > 0:
                         user_info = update.effective_user
@@ -9800,11 +12623,28 @@ async def menu_handler(update, context):
                     elif prize_type == "respin":
                         # لفة إضافية: نصفّر التوقيت ليصير مؤهلاً فوراً
                         update_last_spin_at(user_id, reset=True)
+                        _schedule_spin_notice(
+                            context.bot, user_id,
+                            "🔄 مبروك! ربحت لفة إضافية مجانية 🎡\n\nاضغط «🎰 اللفة المجانية» لتلف مرة تانية."
+                        )
 
                     elif prize_type == "custom_message":
                         user_info = update.effective_user
                         user_display = f"@{user_info.username}" if user_info.username else user_info.first_name
                         await notify_admins(context.bot, f"🎁 جائزة عجلة تحتاج معالجة يدوية\n👤 {user_display} | 🆔 {user_id}\n🎁 {label}")
+                        _schedule_spin_notice(
+                            context.bot, user_id,
+                            f"🎉 مبروك! ربحت: {label}\n\nتم إبلاغ الإدارة وسيتم تسليمك الجائزة."
+                        )
+
+        # أي لفة حقيقية لازم يكون إلها رسالة مخزّنة (بتنبعت بعد اللف وبترجّع قائمة البوت)،
+        # حتى لو ما في جائزة مالية (حظ أوفر) أو فشل تطبيق الجائزة.
+        if eligible and land_index is not None and user_id not in _spin_pending:
+            if chosen_prize_type == "none":
+                _generic = f"😔 حظ أوفر هالمرة! بتقدر تلف مرة تانية بعد {cooldown_hours} ساعة 🎡"
+            else:
+                _generic = "⚠️ تعذّر تطبيق الجائزة. جرّب «🎰 اللفة المجانية» مرة ثانية، أو تواصل مع الإدارة."
+            _schedule_spin_notice(context.bot, user_id, _generic)
 
         spin_url = _build_spin_webapp_url(
             labels=labels,
@@ -9813,6 +12653,21 @@ async def menu_handler(update, context):
             remaining_text=remaining_text,
             prize_type=chosen_prize_type,
         )
+
+        # لف حقيقي: نفتح الواجهة من زر «كيبورد» (مو inline) لأنو بس هيك بتقدر الواجهة تبلّغ البوت
+        # لما يخلص اللف (sendData) فبتوصل رسالة النتيجة بعد ما يشوف العجلة مو قبلها.
+        if eligible and land_index is not None and user_id in _spin_pending:
+            await update.message.reply_text(
+                "🎁 اضغط بالأسفل لمشاهدة نتيجتك على العجلة 🎡",
+                reply_markup=ReplyKeyboardMarkup(
+                    [
+                        [KeyboardButton("🎡 فتح عجلة الحظ", web_app=WebAppInfo(url=spin_url))],
+                        ["🔙 القائمة الرئيسية"],
+                    ],
+                    resize_keyboard=True,
+                ),
+            )
+            return
 
         keyboard = [[InlineKeyboardButton("🎡 فتح عجلة الحظ", web_app={"url": spin_url})]]
 
@@ -10079,6 +12934,8 @@ async def post_init(application):
     application.create_task(sham_code_monitor_loop(application))
     application.create_task(withdraw_payout_loop(application))
     application.create_task(referral_burn_loop(application))
+    application.create_task(sptoday_rate_loop(application))
+    application.create_task(cashier_low_balance_loop(application))
 #----------------------------
 async def admin_create_gift_callback(update, context):
     query = update.callback_query
@@ -10120,12 +12977,17 @@ if __name__ == "__main__":
     application.add_handler(CallbackQueryHandler(manual_check_code_callback, pattern="^mccode_[0-9]+$"))
     application.add_handler(CallbackQueryHandler(admin_deposit_log_test_callback, pattern="^admin_deposit_log_test$"))
     application.add_handler(CallbackQueryHandler(admin_withdraw_log_test_callback, pattern="^admin_withdraw_log_test$"))
+    application.add_handler(CallbackQueryHandler(admin_channels_callback, pattern="^admin_ch_(menu|test_(alerts|deposits|withdrawals|cashier|reports|all))$"))
     application.add_handler(CommandHandler("developer", developer_command))
 
 
     application.add_handler(CallbackQueryHandler(admin_users_callback,      pattern="^admin_users_"))
     application.add_handler(CallbackQueryHandler(ichancy_players_callback,   pattern="^ichancy_players_"))
     application.add_handler(CallbackQueryHandler(admin_panel_callback,       pattern="^admin_panel$"))
+    application.add_handler(CallbackQueryHandler(admin_bot_toggle_callback,  pattern="^admin_bot_toggle$"))
+    application.add_handler(CallbackQueryHandler(admin_wallets_menu_callback, pattern="^admin_wallets_menu$"))
+    application.add_handler(CallbackQueryHandler(admin_manual_code_callback, pattern="^admin_(smc|hmc)_"))
+    application.add_handler(CallbackQueryHandler(admin_players_hub_callback, pattern="^admin_hub_players$"))
     application.add_handler(CallbackQueryHandler(admin_broadcast_callback,   pattern="^admin_broadcast$"))
     application.add_handler(CallbackQueryHandler(admin_dm_callback,          pattern="^admin_dm$"))
     application.add_handler(CallbackQueryHandler(admin_broadcast_confirm_callback, pattern="^admin_bc_(confirm|cancel)$"))
@@ -10133,6 +12995,8 @@ if __name__ == "__main__":
     application.add_handler(CallbackQueryHandler(admin_players_callback, pattern="^admin_pl_"))
     application.add_handler(CallbackQueryHandler(admin_shamlog_callback, pattern="^shamlog:"))
     application.add_handler(CallbackQueryHandler(admin_shcode_callback, pattern="^shcode:"))
+    # group=-2: بوابة الحظر — تسبق كل المعالجات وتوقف أي تفاعل من لاعب محظور
+    application.add_handler(TypeHandler(Update, ban_gate), group=-2)
     # group=-1: يلتقط الرسائل المحوّلة للأدمن قبل باقي المعالجات (ولا يتدخل خارج خطوات «إدارة اللاعبين»)
     application.add_handler(MessageHandler(filters.ALL, admin_players_forward_handler), group=-1)
     application.add_handler(
@@ -10141,11 +13005,15 @@ if __name__ == "__main__":
         pattern="^admin_create_gift$"
     )
     )
-    application.add_handler(CallbackQueryHandler(admin_welcome_bonus_callback, pattern="^(admin_welcome_bonus|toggle_welcome_bonus|set_welcome_bonus_amount)$"))
+    application.add_handler(CallbackQueryHandler(admin_welcome_bonus_callback, pattern="^(admin_welcome_bonus|toggle_welcome_bonus|set_welcome_bonus_amount|toggle_welcome_recharge|set_welcome_recharge_percent)$"))
     application.add_handler(CallbackQueryHandler(admin_delete_user_callback, pattern="^admin_delete_user$"))
+    application.add_handler(CallbackQueryHandler(admin_rates_menu_callback,   pattern="^admin_rates_menu$"))
     application.add_handler(CallbackQueryHandler(admin_set_rate_callback,      pattern="^admin_set_rate$"))
     application.add_handler(CallbackQueryHandler(admin_set_usd_rate_callback,  pattern="^admin_set_usd_rate$"))
+    application.add_handler(CallbackQueryHandler(admin_sptoday_callback, pattern="^sptoday_"))
     application.add_handler(CallbackQueryHandler(admin_notice_callback,        pattern="^admin_notice_"))
+    application.add_handler(CallbackQueryHandler(admin_offers_menu_callback,   pattern="^admin_offers_menu$"))
+    application.add_handler(CallbackQueryHandler(admin_pm_callback,            pattern="^admin_pm:"))
     application.add_handler(CallbackQueryHandler(admin_bonus_menu_callback,    pattern="^admin_bonus_menu$"))
     application.add_handler(CallbackQueryHandler(admin_set_bonus_callback,     pattern="^admin_set_bonus_"))
     application.add_handler(CallbackQueryHandler(admin_cashback_menu_callback, pattern="^admin_cashback_menu$"))
@@ -10194,17 +13062,13 @@ if __name__ == "__main__":
     application.add_handler(CallbackQueryHandler(admin_wdfee_callback, pattern="^wdfee:"))
     application.add_handler(CallbackQueryHandler(ichancy_callback,           pattern="^back_to_menu$"))
     application.add_handler(CallbackQueryHandler(history_callback,           pattern="^history_"))
+    application.add_handler(CallbackQueryHandler(refresh_ichancy_account_callback, pattern="^refresh_ichancy_account$"))
 
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_handler))
     application.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, menu_handler))
     application.add_handler(
     CallbackQueryHandler(handle_callback_query)
     )
-    application.add_handler(
-    CallbackQueryHandler(
-        refresh_ichancy_account_callback,
-        pattern="^refresh_ichancy_account$"
-    ))
     application.add_handler(CommandHandler("developer", developer_command))
     
 
