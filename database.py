@@ -5,7 +5,7 @@ import unicodedata
 from contextlib import contextmanager
 from typing import Optional
 
-DB_PATH = os.getenv("BOT_DB_PATH", "new_databas_one.db")
+DB_PATH = os.getenv("BOT_DB_PATH", "database_new.db")
 
 # =========================================================
 # توحيد رقم العملية (يُستخدم في Python وفي SQL معاً)
@@ -901,6 +901,12 @@ def approve_verified_recharge(
             bonus += coupon["bonus"]
             total += coupon["bonus"]
 
+        # بونص أول شحن للزبون الجديد (نسبة) — إن كان مفعّلاً
+        welcome = _consume_welcome_recharge_bonus(conn, int(user_id), amount, recharge_id)
+        if welcome:
+            bonus += welcome["bonus"]
+            total += welcome["bonus"]
+
         # تسجيل البونص الفعلي لهذه العملية (للتقرير اليومي)
         conn.execute(
             "UPDATE recharge_requests SET bonus=? WHERE id=?",
@@ -933,6 +939,8 @@ def approve_verified_recharge(
             "total": total,
             "coupon_percent": coupon["percent"] if coupon else 0,
             "coupon_bonus": coupon["bonus"] if coupon else 0,
+            "welcome_percent": welcome["percent"] if welcome else 0,
+            "welcome_bonus": welcome["bonus"] if welcome else 0,
         }
 
 # =========================================================
@@ -1405,6 +1413,12 @@ def approve_pending_recharge(
             bonus += coupon["bonus"]
             total += coupon["bonus"]
 
+        # بونص أول شحن للزبون الجديد (نسبة) — إن كان مفعّلاً
+        welcome = _consume_welcome_recharge_bonus(conn, int(row["user_id"]), amount, int(recharge_id))
+        if welcome:
+            bonus += welcome["bonus"]
+            total += welcome["bonus"]
+
         # تسجيل البونص الفعلي لهذه العملية (للتقرير اليومي)
         conn.execute(
             "UPDATE recharge_requests SET bonus=? WHERE id=?",
@@ -1430,6 +1444,8 @@ def approve_pending_recharge(
             "total": total,
             "coupon_percent": coupon["percent"] if coupon else 0,
             "coupon_bonus": coupon["bonus"] if coupon else 0,
+            "welcome_percent": welcome["percent"] if welcome else 0,
+            "welcome_bonus": welcome["bonus"] if welcome else 0,
         }
 
 
@@ -2397,6 +2413,116 @@ def set_shamcash_usd_rate(rate: int):
 
 
 # =========================================================
+# SP-Today: تحديث سعر الدولار التلقائي
+# =========================================================
+# الأسعار من API تُرجع بالليرة القديمة؛ البوت يخزّن بالليرة الجديدة (÷ 100).
+
+def get_sptoday_auto_enabled() -> bool:
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sptoday_auto_enabled'").fetchone()
+        return (row[0] == "1") if row else False
+
+
+def set_sptoday_auto_enabled(enabled: bool):
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('sptoday_auto_enabled', ?)",
+            ("1" if enabled else "0",),
+        )
+
+
+def get_sptoday_side() -> str:
+    """buy | sell | mid — أي سعر نأخذ من دمشق."""
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sptoday_side'").fetchone()
+        side = (row[0] if row else "sell") or "sell"
+        return side if side in ("buy", "sell", "mid") else "sell"
+
+
+def set_sptoday_side(side: str):
+    side = str(side or "sell").strip().lower()
+    if side not in ("buy", "sell", "mid"):
+        raise ValueError("sptoday_side must be buy|sell|mid")
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('sptoday_side', ?)",
+            (side,),
+        )
+
+
+def get_sptoday_targets() -> str:
+    """both | sham | usdt — أي أسعار البوت تُحدَّث."""
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sptoday_targets'").fetchone()
+        t = (row[0] if row else "both") or "both"
+        return t if t in ("both", "sham", "usdt") else "both"
+
+
+def set_sptoday_targets(targets: str):
+    targets = str(targets or "both").strip().lower()
+    if targets not in ("both", "sham", "usdt"):
+        raise ValueError("sptoday_targets must be both|sham|usdt")
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('sptoday_targets', ?)",
+            (targets,),
+        )
+
+
+def get_sptoday_interval_minutes() -> int:
+    """الفاصل بين التحديثات (دقائق). افتراضي 60."""
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sptoday_interval_minutes'").fetchone()
+        try:
+            m = int(row[0]) if row else 60
+        except (TypeError, ValueError):
+            m = 60
+        return max(15, min(m, 24 * 60))
+
+
+def set_sptoday_interval_minutes(minutes: int):
+    minutes = max(15, min(int(minutes), 24 * 60))
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('sptoday_interval_minutes', ?)",
+            (str(minutes),),
+        )
+
+
+def get_sptoday_last_sync():
+    """نص آخر مزامنة ناجحة أو None."""
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sptoday_last_sync'").fetchone()
+        return row[0] if row else None
+
+
+def set_sptoday_last_sync(iso_text: str):
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('sptoday_last_sync', ?)",
+            (str(iso_text),),
+        )
+
+
+def get_sptoday_last_rate() -> int:
+    """آخر سعر جديد (ل.س) جُلب من SP-Today، أو 0."""
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sptoday_last_rate'").fetchone()
+        try:
+            return int(row[0]) if row else 0
+        except (TypeError, ValueError):
+            return 0
+
+
+def set_sptoday_last_rate(rate: int):
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('sptoday_last_rate', ?)",
+            (str(int(rate)),),
+        )
+
+
+# =========================================================
 # ================= بونصات الشحن ==========================
 # =========================================================
 
@@ -3330,6 +3456,165 @@ def get_active_spin_coupons(user_id) -> list:
         """, (int(user_id),)).fetchall()
 
         return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------
+# 🧾 كود Syriatel اليدوي (احتياطي) — لما يتوقف التحقق التلقائي
+# ---------------------------------------------------------
+def get_sy_manual_codes():
+    """قائمة أكواد Syriatel اليدوية (أرقام فقط). فاضية إذا ما في."""
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sy_manual_codes'").fetchone()
+    raw = (row[0] if row else "") or ""
+    out = []
+    for c in str(raw).split(","):
+        c = c.strip()
+        if c.isdigit() and c not in out:
+            out.append(c)
+    return out
+
+
+def set_sy_manual_codes(codes):
+    clean = []
+    for c in codes or []:
+        c = str(c).strip()
+        if c.isdigit() and c not in clean:
+            clean.append(c)
+    with _db() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('sy_manual_codes', ?)",
+                     (",".join(clean),))
+
+
+def get_sy_manual_mode():
+    """هل وضع الكود اليدوي لسيرتيل مفعّل؟ (الافتراضي: لا)"""
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sy_manual_mode'").fetchone()
+    return bool(row) and str(row[0]) == '1'
+
+
+def set_sy_manual_mode(enabled: bool):
+    with _db() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('sy_manual_mode', ?)",
+                     ('1' if enabled else '0',))
+
+
+# ---------------------------------------------------------
+# 🧾 كود Sham Cash اليدوي (احتياطي) — لما يتوقف التحقق التلقائي
+# ---------------------------------------------------------
+def get_sh_manual_codes():
+    """قائمة أكواد Sham Cash اليدوية. فاضية إذا ما في."""
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sh_manual_codes'").fetchone()
+    raw = (row[0] if row else "") or ""
+    out = []
+    for c in str(raw).split(","):
+        c = c.strip()
+        if c and c.lower() not in [x.lower() for x in out]:
+            out.append(c)
+    return out
+
+
+def set_sh_manual_codes(codes):
+    clean = []
+    for c in codes or []:
+        c = str(c).strip()
+        if c and "," not in c and c.lower() not in [x.lower() for x in clean]:
+            clean.append(c)
+    with _db() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('sh_manual_codes', ?)",
+                     (",".join(clean),))
+
+
+def get_sh_manual_mode():
+    """هل وضع الكود اليدوي لشام كاش مفعّل؟ (الافتراضي: لا)"""
+    with _db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='sh_manual_mode'").fetchone()
+    return bool(row) and str(row[0]) == '1'
+
+
+def set_sh_manual_mode(enabled: bool):
+    with _db() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('sh_manual_mode', ?)",
+                     ('1' if enabled else '0',))
+
+
+# ---------------------------------------------------------
+# 🎁 البونص الترحيبي — نسبة على أول عملية شحن (بديل المصاري الثابتة)
+# ---------------------------------------------------------
+def get_welcome_recharge_config():
+    """(مفعّل؟, النسبة %) لبونص أول شحن للزبون الجديد. الافتراضي: متوقف، 10%."""
+    with _db() as conn:
+        rows = {r[0]: r[1] for r in conn.execute(
+            "SELECT key, value FROM settings WHERE key IN ('welcome_recharge_enabled', 'welcome_recharge_percent')"
+        ).fetchall()}
+    enabled = str(rows.get('welcome_recharge_enabled', '0')) == '1'
+    try:
+        percent = float(rows.get('welcome_recharge_percent', '10'))
+    except (TypeError, ValueError):
+        percent = 10.0
+    return enabled, percent
+
+
+def set_welcome_recharge_config(enabled: bool, percent: float):
+    with _db() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('welcome_recharge_enabled', ?)",
+                     ('1' if enabled else '0',))
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('welcome_recharge_percent', ?)",
+                     (str(float(percent)),))
+
+
+def set_welcome_bonus_mode(mode: str):
+    """يضبط نوع البونص الترحيبي: 'money' (مصاري عند إنشاء الحساب) | 'percent' (نسبة على أول شحن) | 'off'.
+    واحد منهم فقط يكون مفعّل؛ القيم (المبلغ/النسبة) ما بتتغيّر."""
+    with _db() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('welcome_bonus_enabled', ?)",
+                     ('1' if mode == 'money' else '0',))
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('welcome_recharge_enabled', ?)",
+                     ('1' if mode == 'percent' else '0',))
+
+
+def get_welcome_recharge_offer(user_id: int) -> float:
+    """نسبة بونص أول شحن المعروضة لهالزبون الآن (0 إذا متوقف أو الزبون شحن قبل)."""
+    enabled, percent = get_welcome_recharge_config()
+    if not enabled or percent <= 0:
+        return 0.0
+    with _db() as conn:
+        prior = conn.execute(
+            "SELECT 1 FROM recharge_requests WHERE user_id=? AND status='approved' LIMIT 1",
+            (int(user_id),)
+        ).fetchone()
+    return 0.0 if prior else float(percent)
+
+
+def _consume_welcome_recharge_bonus(conn, user_id: int, amount: int, recharge_id):
+    """
+    بونص أول شحن للزبون الجديد (داخل نفس معاملة الشحن). يُمنح فقط إذا:
+    الميزة مفعّلة + هذا أول شحن معتمد للزبون (ما في أي شحنة معتمدة قبله).
+    يرجع {"percent", "bonus"} أو None.
+    """
+    rows = {r[0]: r[1] for r in conn.execute(
+        "SELECT key, value FROM settings WHERE key IN ('welcome_recharge_enabled', 'welcome_recharge_percent')"
+    ).fetchall()}
+    if str(rows.get('welcome_recharge_enabled', '0')) != '1':
+        return None
+    try:
+        percent = float(rows.get('welcome_recharge_percent', '10'))
+    except (TypeError, ValueError):
+        return None
+    if percent <= 0:
+        return None
+
+    prior = conn.execute(
+        "SELECT 1 FROM recharge_requests WHERE user_id=? AND status='approved' AND id<>? LIMIT 1",
+        (int(user_id), int(recharge_id))
+    ).fetchone()
+    if prior:
+        return None
+
+    bonus = int(int(amount) * percent / 100)
+    if bonus <= 0:
+        return None
+    return {"percent": percent, "bonus": bonus}
 
 
 def _consume_recharge_coupon(conn, user_id: int, amount: int, recharge_id):
