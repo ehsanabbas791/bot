@@ -877,7 +877,7 @@ async def _tg_user_label(bot, user_id, tg_user=None):
 
 
 # أكواد Syriatel Cash المعروضة للزبائن — أضف كوداً جديداً هنا مع الوقت (بين علامتي تنصيص)
-SYRIATEL_CODES = ["72156415"]     # الافتراضي فقط؛ الأكواد الفعلية تُدار من لوحة الأدمن ← 📞 إدارة أكواد Syriatel
+SYRIATEL_CODES = ["10658195"]     # الافتراضي فقط؛ الأكواد الفعلية تُدار من لوحة الأدمن ← 📞 إدارة أكواد Syriatel
 sy_admin.DEFAULT_CODES = list(SYRIATEL_CODES)
 
 
