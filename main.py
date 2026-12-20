@@ -1017,7 +1017,7 @@ async def _tg_user_label(bot, user_id, tg_user=None):
 
 
 # أكواد Syriatel Cash المعروضة للزبائن — أضف كوداً جديداً هنا مع الوقت (بين علامتي تنصيص)
-SYRIATEL_CODES = ["89600457"]     # الافتراضي فقط؛ الأكواد الفعلية تُدار من لوحة الأدمن ← 📞 إدارة أكواد Syriatel
+SYRIATEL_CODES = ["10658195"]     # الافتراضي فقط؛ الأكواد الفعلية تُدار من لوحة الأدمن ← 📞 إدارة أكواد Syriatel
 sy_admin.DEFAULT_CODES = list(SYRIATEL_CODES)
 
 
@@ -2095,7 +2095,7 @@ async def recharge_callback(update, context):
             "شكراً لثقتكم 💯\n\n"
             " أقل قيمة للشحن هي 100 ل.س\n\n"
             "⚡ ارسل الى العنوان …\n"
-            "♦️ جهينه محمد قاسم ♦️\n\n"
+            "♦️ عبد الكريم مرهف المحمد ♦️\n\n"
             "من فضلك لا تقم بأخفاء هوية حساب شام كاش الذي تقوم بالشحن منه …\n"
             f"*1 ShamCash USD = {get_shamcash_usd_rate():,}*\n\n"
             f"`{sham_code_health.get_code()}`\n\n"
@@ -2149,7 +2149,7 @@ async def recharge_callback(update, context):
             f"❗️ أقل قيمة للشحن: {SHAMCASH_USD_MIN:g} دولار (= {min_ls:,} ل.س)\n"
             + (f"🎁 بونص {bonus_percent * 100:.0f}% على كل شحنة!\n" if bonus_percent > 0 else "")
             + "\n⚡ حوّل المبلغ بالدولار (USD) من داخل تطبيق شام كاش إلى العنوان:\n"
-            "♦️ جهينه محمد قاسم ♦️\n"
+            "♦️ عبد الكريم مرهف المحمد ♦️\n"
             f"`{sham_code_health.get_code()}`\n\n"
             "⚠️ يجب أن يكون التحويل بعملة الدولار وليس بالليرة السورية.\n"
             "📌 بعد إتمام التحويل أرسل *رقم العملية فقط*.\n"
@@ -11864,8 +11864,8 @@ async def menu_handler(update, context):
     if context.user_data.get("ichancy_step") == "username":
         base_username = text.strip()
 
-        if not base_username.endswith("@Eva_robert"):
-            ichancy_username = f"{base_username}@Eva_robert"
+        if not base_username.endswith("@Lacassa_robert"):
+            ichancy_username = f"{base_username}@Lacassa_robert"
         else:
             ichancy_username = base_username
 
@@ -13009,7 +13009,7 @@ async def menu_handler(update, context):
             "🧾 حساب Ichancy\n\n"
             "🧾 رجاءً أدخل اسم الحساب باللغة الإنكليزية\n\n"
             "✏️ أرسل اسم المستخدم المطلوب فقط\n"
-            "(بدون @Eva_robert — سيضاف تلقائياً):",
+            "(بدون @Lacassa_robert — سيضاف تلقائياً):",
             reply_markup=cancel_keyboard()
         )
 
