@@ -33,7 +33,7 @@ from sham_transfer import clean_address, fetch_balances
 log = logging.getLogger("sham_code_health")
 
 SETTINGS_KEY = "sham_deposit_code"
-DEFAULT_CODE = "97e172a587d6dd6daf23c47fc2c67cb4"   # الكود الذي كان مكتوباً بالكود البرمجي
+DEFAULT_CODE = "d014dd2eb9bc78312ea4877a9dc5cf57"   # الكود الذي كان مكتوباً بالكود البرمجي
 CACHE_TTL_SECONDS = 300
 
 _CODE_RE = re.compile(r"[A-Za-z0-9]{16,64}")
