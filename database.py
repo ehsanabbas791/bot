@@ -323,6 +323,18 @@ with _db() as conn:
     )
     """)
 
+    # لفة محجوزة بانتظار أن يلفّ الزبون العجلة بإيده (الجائزة ما بتنصرف قبل هيك)
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS spin_pending (
+        user_id INTEGER PRIMARY KEY,
+        prize_id INTEGER,
+        label TEXT,
+        prize_type TEXT,
+        amount INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
     existing_prizes = conn.execute("""
         SELECT COUNT(*) FROM spin_prizes
     """).fetchone()[0]
@@ -1048,7 +1060,79 @@ def transaction_already_used(txid, method=None):
             return dict(row)
 
         return None
-    
+
+
+def burn_transaction_number(txid, admin_id, amount=0, method="غير معروفة") -> dict:
+    """
+    حرق رقم عملية يدوياً من الأدمن: يُسجَّل بالسجل الدائم بحالة 'burned'
+    فلا يقبله البوت أبداً (أي طريقة دفع / أي زبون).
+
+    - لا يؤثر على إحصائيات الشحن (التقارير تعتمد status='approved' فقط).
+    - إذا كان الرقم مسجلاً مسبقاً (بالسجل الدائم أو القديم) لا يُكتب شيء.
+
+    يرجع:
+        {"ok": True,  "status": "burned"}
+        {"ok": False, "status": "already_used", "existing": {...}}
+        {"ok": False, "status": "invalid"}
+    """
+    normalized = _normalize_txid(txid)
+    if not normalized:
+        return {"ok": False, "status": "invalid"}
+
+    existing = transaction_already_used(txid)
+    if existing:
+        return {"ok": False, "status": "already_used", "existing": existing}
+
+    try:
+        amount = int(amount or 0)
+    except (TypeError, ValueError):
+        amount = 0
+
+    with _db() as conn:
+        try:
+            conn.execute("""
+                INSERT INTO recharge_transaction_ledger
+                (
+                    transaction_id_normalized,
+                    transaction_id,
+                    user_id,
+                    amount,
+                    method,
+                    status
+                )
+                VALUES (?, ?, ?, ?, ?, 'burned')
+            """, (
+                normalized,
+                str(txid).strip(),
+                int(admin_id),
+                amount,
+                str(method or "غير معروفة"),
+            ))
+        except sqlite3.IntegrityError:
+            row = conn.execute("""
+                SELECT
+                    transaction_id_normalized,
+                    transaction_id,
+                    user_id,
+                    amount,
+                    method,
+                    status,
+                    recharge_id,
+                    created_at,
+                    approved_at
+                FROM recharge_transaction_ledger
+                WHERE transaction_id_normalized=?
+                LIMIT 1
+            """, (normalized,)).fetchone()
+            return {
+                "ok": False,
+                "status": "already_used",
+                "existing": dict(row) if row else None,
+            }
+
+    return {"ok": True, "status": "burned"}
+
+
 def create_pending_recharge_once(user_id, amount, txid, method) -> dict:
     """
     إنشاء طلب شحن pending مع حجز رقم العملية بشكل دائم.
@@ -2223,6 +2307,71 @@ def pick_random_spin_prize():
         return None
 
     return random.choices(prizes, weights=weights, k=1)[0]
+
+
+# =========================================================
+# لفة محجوزة (Pending) — الجائزة تُحدَّد وتُحجز عند فتح العجلة،
+# لكن ما بتنصرف إلا بعد ما يلفّ الزبون العجلة فعلياً
+# =========================================================
+
+def set_spin_pending(user_id, prize):
+    """يحفظ الجائزة المحجوزة للمستخدم (نسخة من بياناتها لحظة الحجز)."""
+
+    with _db() as conn:
+
+        conn.execute("""
+            INSERT OR REPLACE INTO spin_pending
+                (user_id, prize_id, label, prize_type, amount)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            int(user_id),
+            int(prize["id"]),
+            prize["label"],
+            prize["prize_type"],
+            int(prize.get("amount") or 0),
+        ))
+
+
+def get_spin_pending(user_id):
+    """الجائزة المحجوزة بانتظار اللف (dict) أو None."""
+
+    with _db() as conn:
+
+        row = conn.execute("""
+            SELECT prize_id, label, prize_type, amount
+            FROM spin_pending
+            WHERE user_id=?
+        """, (int(user_id),)).fetchone()
+
+        return dict(row) if row else None
+
+
+def pop_spin_pending(user_id):
+    """
+    يسحب الجائزة المحجوزة ويحذفها بشكل ذرّي (مرة واحدة فقط): لو وصلت
+    إشارة «خلصت اللفة» مرتين ما بتنصرف الجائزة إلا مرة. يرجع dict أو None.
+    """
+
+    with _db() as conn:
+
+        row = conn.execute("""
+            SELECT prize_id, label, prize_type, amount
+            FROM spin_pending
+            WHERE user_id=?
+        """, (int(user_id),)).fetchone()
+
+        if not row:
+            return None
+
+        cur = conn.execute("""
+            DELETE FROM spin_pending
+            WHERE user_id=?
+        """, (int(user_id),))
+
+        if cur.rowcount != 1:
+            return None
+
+        return dict(row)
 
 
 # =========================================================

@@ -1,7 +1,9 @@
+import httpx
+from telegram.request import HTTPXRequest
 from telegram import BotCommand
 from telegram.error import RetryAfter, Forbidden, BadRequest, TelegramError
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, CallbackQueryHandler, ApplicationHandlerStop, TypeHandler
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update, KeyboardButton, WebAppInfo
 from database import (
     get_user, update_balance, create_recharge, create_withdraw,delete_user,
     update_ichancy_account, update_user_agreed, get_user_balance,get_welcome_bonus_config,
@@ -14,6 +16,7 @@ from database import (
     add_spin_prize, set_spin_prize_active, delete_spin_prize,
     update_spin_prize_weight,
     get_spin_prize, pick_random_spin_prize,
+    set_spin_pending, get_spin_pending, pop_spin_pending,
     get_all_users,
     get_usdt_rate, set_usdt_rate, approve_verified_recharge,set_referrer,
     get_referral_info,
@@ -110,12 +113,14 @@ from ichancy_api2 import (
     deposit_to_player, withdraw_from_player, get_all_players,get_player_balance
 )
 from payment_api import verify_payment
+from payment_api import find_syriatel_transaction, find_shamcash_transaction
+from database import burn_transaction_number, normalize_txid as _burn_normalize_txid
 
 # ============================
 # الإعدادات الأساسية
 # ============================
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ADMIN_IDS = [9080323424,399342811]  # ← حط IDs الأدمنية هون
+ADMIN_IDS = [1062895844]  # ← حط IDs الأدمنية هون
 
 # ============================
 # 📊 قناة التقارير (التقرير اليومي 01:00 بتوقيت دمشق)
@@ -597,7 +602,7 @@ async def admin_sptoday_callback(update, context):
 
 # الحد الأدنى للسحب حسب الطريقة (بالليرة السورية الجديدة). الطريقة غير المذكورة = بلا حد أدنى.
 WITHDRAW_MIN_BY_METHOD = {
-    "Sham Cash": 1000,
+    "Sham Cash": 500,
     "Syriatel Cash": 500,
 }
 
@@ -651,6 +656,95 @@ async def send_alert(bot, text):
 def _alert_user_line(tg_user, user_id):
     name = f"@{tg_user.username}" if getattr(tg_user, "username", None) else (getattr(tg_user, "first_name", None) or "-")
     return f"👤 المستخدم: {name}\n🆔 المعرف: {user_id}"
+
+
+async def _send_big_withdraw_alert(bot, tg_user, user_id, user, method, amount, fee_pct, fee, net_amount, wid=None):
+    """
+    تنبيه «طلب سحب كبير» (المبلغ أكبر من WITHDRAW_ALERT_THRESHOLD).
+    بيشتغل بالخلفية ومستقل عن باقي خطوات الطلب، وما بيرمي استثناءً أبداً.
+    بيسجّل بالـ log نتيجة الإرسال (logger: big_withdraw_alert) حتى نعرف وين راح التنبيه.
+    """
+    log = logging.getLogger("big_withdraw_alert")
+    try:
+        ok = await send_alert(
+            bot,
+            "🚨 تنبيه: طلب سحب كبير\n\n"
+            f"{_alert_user_line(tg_user, user_id)}\n"
+            + (f"🔖 رقم الطلب: #{wid}\n" if wid else "")
+            + f"💳 الطريقة: {method}\n"
+            f"💰 المبلغ: {amount:,} {CURRENCY_LABEL} (الحد: {WITHDRAW_ALERT_THRESHOLD:,})\n"
+            f"📉 الحسم ({_fmt_pct(fee_pct)}): {fee:,} {CURRENCY_LABEL}\n"
+            f"💵 يصله: {net_amount:,} {CURRENCY_LABEL}\n"
+            f"🎮 iChancy: {(user or {}).get('ichancy_username')}\n\n"
+            "⏳ بانتظار موافقة الأدمن"
+        )
+        if ok:
+            log.info("big withdraw alert delivered to alerts channel: user=%s amount=%s wid=%s", user_id, amount, wid)
+        else:
+            log.warning(
+                "big withdraw alert did NOT reach the alerts channel (fallback used): "
+                "user=%s amount=%s wid=%s ALERTS_CHANNEL_ID=%s", user_id, amount, wid, ALERTS_CHANNEL_ID
+            )
+    except Exception:
+        log.exception("big withdraw alert failed: user=%s amount=%s wid=%s", user_id, amount, wid)
+
+
+async def _send_ichancy_withdraw_alert(bot, tg_user, user_id, user, player_id, amount,
+                                       site_before_nps, site_withdrawn_nps, bot_after):
+    """
+    تنبيه لقناة التنبيهات: زبون سحب من حسابو بالموقع (Ichancy) لرصيد البوت مبلغ أكبر من
+    ICHANCY_WITHDRAW_ALERT_THRESHOLD. بيشتغل بالخلفية بعد نجاح السحب وما بيرمي استثناءً أبداً.
+    معلومات الحساب: تيليغرام + حساب iChancy + Player ID + الأرصدة قبل/بعد + آخر الشحنات.
+    (كلمة سر الأيشانسي ما بتنبعت أبداً.)
+    """
+    log = logging.getLogger("ichancy_withdraw_alert")
+    try:
+        user = user or {}
+        label = await _tg_user_label(bot, user_id, tg_user)
+        full_name = getattr(tg_user, "full_name", None) or getattr(tg_user, "first_name", None) or "-"
+
+        try:
+            overview = await asyncio.wait_for(asyncio.to_thread(get_user_recharge_overview, user_id, 4), timeout=10)
+        except Exception:
+            overview = {}
+
+        site_after = (site_before_nps or 0) - (site_withdrawn_nps or 0)
+        lines = [
+            "⚠️ تنبيه ⚠️",
+            "سحب رصيد بمبلغ كبير",
+            "",
+            f"👤 المستخدم: {label}",
+            f"📛 الاسم: {full_name}",
+            f"🆔 ايدي تيليغرام: {user_id}",
+            f"🎮 حساب iChancy: {user.get('ichancy_username') or '-'}",
+            f"🔑 Player ID: {player_id}",
+            "",
+            f"💰 المبلغ المسحوب: {amount:,.0f} {CURRENCY_LABEL} (الحد: {ICHANCY_WITHDRAW_ALERT_THRESHOLD:,})",
+            f"🎰 رصيد حسابه بالموقع: {nps_to_ls(site_before_nps):,.0f} ← {nps_to_ls(site_after):,.0f} {CURRENCY_LABEL}",
+            f"💳 رصيده بالبوت: {bot_after - amount:,.0f} ← {bot_after:,.0f} {CURRENCY_LABEL}",
+        ]
+
+        recent = (overview or {}).get("recent") or []
+        lines += ["", "🧾 آخر 4 عمليات شحن:"]
+        if recent:
+            for i, r in enumerate(recent, 1):
+                lines.append(f"{i}) {r['amount']:,} {CURRENCY_LABEL} — {r['method']} — {str(r['at'] or '')[:10]}")
+        else:
+            lines.append("لا توجد عمليات شحن سابقة")
+
+        by_method = (overview or {}).get("by_method") or {}
+        if by_method:
+            lines += ["", "📊 إجمالي شحنه حسب الطريقة:"]
+            for name, v in sorted(by_method.items(), key=lambda kv: kv[1]["total"], reverse=True):
+                lines.append(f"• {name}: {v['count']} عملية / {v['total']:,} {CURRENCY_LABEL}")
+
+        ok = await send_alert(bot, "\n".join(lines))
+        if ok:
+            log.info("ichancy withdraw alert delivered: user=%s amount=%s", user_id, amount)
+        else:
+            log.warning("ichancy withdraw alert did NOT reach the alerts channel (fallback used): user=%s amount=%s", user_id, amount)
+    except Exception:
+        log.exception("ichancy withdraw alert failed: user=%s amount=%s", user_id, amount)
 
 
 # ============================
@@ -714,7 +808,9 @@ def _sham_account_lookup(address):
 
 def _withdraw_log_text(label, user_id, method, amount, fee_pct, fee, net, account,
                        ichancy_username, overview, acct_name=None, acct_code=None):
-    lines = [f"📤 طلب سحب — {method}", "", f"🆔 ايدي الزبون: {user_id} ({label})",
+    # النص بصيغة HTML: كل قيمة ديناميكية escaped، وأرقام حساب شام داخل <code> لتُنسخ بضغطة
+    _e = lambda v: _esc_html(str(v))
+    lines = [f"📤 طلب سحب — {_e(method)}", "", f"🆔 ايدي الزبون: {user_id} ({_e(label)})",
              f"💰 مبلغ السحب (يُخصم من رصيده): {amount:,} {CURRENCY_LABEL}"]
 
     if fee > 0:
@@ -726,16 +822,16 @@ def _withdraw_log_text(label, user_id, method, amount, fee_pct, fee, net, accoun
     lines.append("")
 
     if method == "Sham Cash":
-        lines.append(f"🏦 حساب شام: {account}")
-        lines.append(f"👤 اسم الحساب: {acct_name or 'غير متاح'}")
-        lines.append(f"🔑 رقم الحساب: {acct_code or 'غير متاح'}")
+        lines.append(f"🏦 حساب شام: <code>{_e(account)}</code>")
+        lines.append(f"👤 اسم الحساب: {_e(acct_name) if acct_name else 'غير متاح'}")
+        lines.append("🔑 رقم الحساب: " + (f"<code>{_e(acct_code)}</code>" if acct_code else "غير متاح"))
     elif method == "Syriatel Cash":
-        lines.append(f"📱 رقم الزبون: {account}")
+        lines.append(f"📱 رقم الزبون: {_e(account)}")
     else:
-        lines.append(f"🏦 المحفظة: {account}")
+        lines.append(f"🏦 المحفظة: {_e(account)}")
 
     if method != "Syriatel Cash" and ichancy_username:
-        lines.append(f"🎮 iChancy: {ichancy_username}")
+        lines.append(f"🎮 iChancy: {_e(ichancy_username)}")
 
     recent = overview.get("recent") or []
     lines.append("")
@@ -743,7 +839,7 @@ def _withdraw_log_text(label, user_id, method, amount, fee_pct, fee, net, accoun
     if recent:
         for i, r in enumerate(recent, 1):
             day = str(r["at"] or "")[:10]
-            lines.append(f"{i}) {r['amount']:,} {CURRENCY_LABEL} — {r['method']} — {day}")
+            lines.append(f"{i}) {r['amount']:,} {CURRENCY_LABEL} — {_e(r['method'])} — {_e(day)}")
     else:
         lines.append("لا توجد عمليات شحن سابقة")
 
@@ -753,10 +849,10 @@ def _withdraw_log_text(label, user_id, method, amount, fee_pct, fee, net, accoun
         top_name, top = ranked[0]
         lines.append("")
         lines.append(
-            f"📊 أكثر طريقة شحن: {top_name} — {top['count']} عملية / {top['total']:,} {CURRENCY_LABEL}"
+            f"📊 أكثر طريقة شحن: {_e(top_name)} — {top['count']} عملية / {top['total']:,} {CURRENCY_LABEL}"
         )
         for name, v in ranked[1:]:
-            lines.append(f"   مقابل {name}: {v['count']} عملية / {v['total']:,} {CURRENCY_LABEL}")
+            lines.append(f"   مقابل {_e(name)}: {v['count']} عملية / {v['total']:,} {CURRENCY_LABEL}")
 
     return "\n".join(lines)
 
@@ -822,6 +918,50 @@ async def cashier_low_balance_loop(application):
             await asyncio.sleep(300)
 
 
+# تنبيه «رصيد الكاشيرة لا يكفي لشحن زبون»: مرة كل 5 دقايق للزبون الواحد (حتى ما يتكرر إذا ضغط كذا مرة)
+_CASHIER_SHORT_ALERT_COOLDOWN = 5 * 60
+_cashier_short_last = {}
+
+
+async def alert_cashier_short_for_charge(bot, tg_user, user_id, user, amount, cashier_bal):
+    """
+    عند شحن زبون لحساب الأيشانسي من رصيد البوت: إذا رصيد الكاشيرة أقل من المبلغ المراد شحنو
+    → تنبيه بقناة التنبيهات بمعلومات الزبون والمبلغ ورصيد الكاشيرة والنقص.
+    بتاخد رصيد الكاشيرة جاهز (من نفس الجلب قبل الإيداع) فما في طلب API إضافي. ما بترمي استثناءً أبداً.
+    """
+    log = logging.getLogger("cashier_low")
+    try:
+        if cashier_bal is None or cashier_bal >= amount:
+            return
+
+        now = time.time()
+        if now - _cashier_short_last.get(user_id, 0) < _CASHIER_SHORT_ALERT_COOLDOWN:
+            return
+        _cashier_short_last[user_id] = now
+
+        user = user or {}
+        username = f"@{tg_user.username}" if getattr(tg_user, "username", None) else "—"
+        full_name = (getattr(tg_user, "full_name", None) or getattr(tg_user, "first_name", None) or "—")
+
+        await send_alert(bot, "\n".join([
+            "🚨 تنبيه: رصيد الكاشيرة لا يكفي لشحن زبون",
+            "",
+            f"👤 الاسم: {full_name}",
+            f"🔗 اليوزر: {username}",
+            f"🆔 المعرف: {user_id}",
+            f"🎮 iChancy: {user.get('ichancy_username') or '—'}",
+            f"💼 رصيده بالبوت: {int(user.get('balance') or 0):,} {CURRENCY_LABEL}",
+            "",
+            f"💰 المبلغ المراد شحنه: {amount:,.0f} {CURRENCY_LABEL}",
+            f"🏦 رصيد الكاشيرة الحالي: {_cl_fmt(cashier_bal)}",
+            f"⚠️ النقص: {_cl_fmt(amount - cashier_bal)}",
+            "",
+            "غالباً رح يفشل شحنو لحد ما ينشحن رصيد الكاشيرة.",
+        ]))
+    except Exception:
+        log.exception("alert_cashier_short_for_charge failed")
+
+
 async def log_cashier_op(bot, kind, user_id, amount, bot_before, bot_after, cashier_before, cashier_after=None):
     """
     يسجل عملية شحن ("in") أو سحب ("out") لحساب Ichancy بقناة سجل كاشيرة.
@@ -877,7 +1017,7 @@ async def _tg_user_label(bot, user_id, tg_user=None):
 
 
 # أكواد Syriatel Cash المعروضة للزبائن — أضف كوداً جديداً هنا مع الوقت (بين علامتي تنصيص)
-SYRIATEL_CODES = ["10658195"]     # الافتراضي فقط؛ الأكواد الفعلية تُدار من لوحة الأدمن ← 📞 إدارة أكواد Syriatel
+SYRIATEL_CODES = ["89600457"]     # الافتراضي فقط؛ الأكواد الفعلية تُدار من لوحة الأدمن ← 📞 إدارة أكواد Syriatel
 sy_admin.DEFAULT_CODES = list(SYRIATEL_CODES)
 
 
@@ -893,6 +1033,12 @@ MANUAL_MIN_SYP = 200
 
 # أقل مبلغ يمكن للزبون شحنه لحسابه في الأيشانسي من رصيد البوت (ل.س جديدة)
 ICHANCY_CHARGE_MIN = 100
+
+# أقل مبلغ يمكن سحبه من حساب الأيشانسي إلى رصيد البوت (ل.س جديدة)
+ICHANCY_WITHDRAW_MIN = 200
+
+# أي سحب من حساب الأيشانسي إلى رصيد البوت أكبر من هالمبلغ (ل.س) بينبعت عنو تنبيه لقناة التنبيهات
+ICHANCY_WITHDRAW_ALERT_THRESHOLD = 20000
 
 
 def _payment_code(payment, method):
@@ -1049,64 +1195,22 @@ REFERRAL_CHECK_INITIAL_DELAY_SECONDS = 90
 # ============================
 # عجلة الحظ (Spin Wheel)
 # ============================
-SPIN_WEBAPP_BASE_URL = "https://ehsanabbas791.github.io/La_Casa/spin.html"
-
+SPIN_WEBAPP_BASE_URL = "https://ehsanabbas791.github.io/eva_spin/spin_eva.html"
 _spin_notice_tasks = set()
 
-# رسائل نتيجة العجلة المخزّنة لكل مستخدم: {user_id: {"text": str, "task": Task}}.
-# القرار والجائزة بيتطبقوا من السيرفر لحظة الضغط، بس الرسالة ما بتنبعت قبل ما المستخدم يخلّص اللف:
-#   1) فوراً لما واجهة العجلة تبلّغ البوت إنو اللف خلص (Telegram.WebApp.sendData → web_app_data)
-#   2) احتياطياً بعد SPIN_NOTICE_FALLBACK_SECONDS إذا ما وصلت الإشارة (حتى ما تضيع الرسالة).
-_spin_pending = {}
-SPIN_NOTICE_FALLBACK_SECONDS = 180
 
-
-async def _flush_spin_notice(bot, user_id):
-    """بيبعت رسالة النتيجة المخزّنة للمستخدم (إن وُجدت) وبيرجّع له قائمة البوت. ما بيثق بأي بيانات من الواجهة."""
-    item = _spin_pending.pop(user_id, None)
-    if not item:
-        return False
-
-    task = item.get("task")
-    if task is not None and task is not asyncio.current_task() and not task.done():
-        task.cancel()
-
-    try:
-        await bot.send_message(user_id, item["text"], reply_markup=main_menu(user_id))
-    except Exception:
-        pass
-    return True
-
-
-def _schedule_spin_notice(bot, user_id, text, delay=SPIN_NOTICE_FALLBACK_SECONDS):
+def _schedule_spin_notice(bot, user_id, text, delay=45):
     """
-    يخزّن رسالة نتيجة العجلة للمستخدم. بتنبعت لما يخلص اللف (web_app_data) أو احتياطياً بعد delay ثانية.
+    رسالة تأكيد للكوبونات بعد delay ثانية من فتح العجلة (حتى لا تُحرق المفاجأة قبل اللف).
     """
-    old = _spin_pending.pop(user_id, None)
-    if old:
-        # رسالة قديمة لسا ما انبعتت: نبعتها هلق بدل ما تضيع
-        if old.get("task") is not None and not old["task"].done():
-            old["task"].cancel()
-
-        async def _send_old(old_text=old["text"]):
-            try:
-                await bot.send_message(user_id, old_text)
-            except Exception:
-                pass
-
-        _t = asyncio.get_running_loop().create_task(_send_old())
-        _spin_notice_tasks.add(_t)
-        _t.add_done_callback(_spin_notice_tasks.discard)
-
-    async def _fallback():
+    async def _send():
+        await asyncio.sleep(delay)
         try:
-            await asyncio.sleep(delay)
-        except asyncio.CancelledError:
-            return
-        await _flush_spin_notice(bot, user_id)
+            await bot.send_message(user_id, text)
+        except Exception:
+            pass
 
-    task = asyncio.get_running_loop().create_task(_fallback())
-    _spin_pending[user_id] = {"text": text, "task": task}
+    task = asyncio.get_running_loop().create_task(_send())
     _spin_notice_tasks.add(task)
     task.add_done_callback(_spin_notice_tasks.discard)
 
@@ -1127,6 +1231,93 @@ def _build_spin_webapp_url(labels, eligible, land_index=None, remaining_text="",
     }
     encoded = urllib.parse.quote(json.dumps(payload, ensure_ascii=False))
     return f"{SPIN_WEBAPP_BASE_URL}?data={encoded}"
+
+
+async def _apply_spin_prize(bot, user_id, user_info, prize):
+    """
+    تصرف الجائزة المحجوزة — تُستدعى فقط بعد ما يلفّ الزبون العجلة فعلياً
+    (إشارة spin_complete من الواجهة). ترجع نص رسالة النتيجة للزبون.
+    """
+    prize_type = prize["prize_type"]
+    amount = int(prize.get("amount") or 0)
+    label = prize["label"]
+    user_display = f"@{user_info.username}" if user_info.username else user_info.first_name
+
+    if prize_type == "cash" and amount > 0:
+        # رصيد البوت فقط (مثل كل المكافآت الأخرى)
+        update_balance(user_id, amount)
+        log_bonus_event(user_id, "spin", amount)
+        try:
+            await notify_deposits(bot, f"🎡 جائزة عجلة\n👤 {user_display} | 🆔 {user_id}\n💰 {amount:,} {CURRENCY_LABEL} ({label})")
+        except Exception as exc:
+            print(f"⚠️ تعذر إرسال إشعار جائزة العجلة: {exc}")
+        return f"🎉 مبروك! تم إضافة {amount:,} {CURRENCY_LABEL} لرصيد حسابك في البوت 💰"
+
+    if prize_type in SPIN_PERCENT_PRIZE_TYPES and amount > 0:
+        try:
+            if prize_type == "recharge_bonus":
+                grant_spin_coupon(user_id, "recharge_bonus", amount)
+                notice = (
+                    f"🎁 مبروك! ربحت زيادة {amount}% على شحنتك القادمة 📈\n\n"
+                    f"تُضاف الزيادة تلقائياً على أول شحن معتمد لك."
+                )
+            else:
+                coupon_day = _shift_day(syria_now().strftime("%Y-%m-%d"), 1)
+                grant_spin_coupon(user_id, "daily_cashback", amount, applies_day=coupon_day)
+                notice = (
+                    f"🎁 مبروك! ربحت تعويضاً يومياً {amount}% 🌅\n\n"
+                    f"يشمل خسارة يوم {coupon_day} (اليوم الكامل القادم)، ويُصرف الساعة "
+                    f"{DAILY_CASHBACK_HOUR}:00 صباح اليوم التالي بشرط أن يكون رصيدك في iChancy = 0 "
+                    f"عند 12:00 ليلاً وسحوبك ≤ إيداعاتك."
+                )
+        except Exception as exc:
+            update_last_spin_at(user_id, reset=True)   # لا يضيع دوره إن فشل منح الكوبون
+            print(f"⚠️ فشل منح كوبون العجلة للمستخدم {user_id}: {exc}")
+            return "⚠️ صار خطأ بصرف الجائزة، تقدر تلف مرة ثانية هلق 🎡"
+        try:
+            await notify_deposits(bot, f"🎡 جائزة عجلة\n👤 {user_display} | 🆔 {user_id}\n🎟️ {label}")
+        except Exception as exc:
+            print(f"⚠️ تعذر إرسال إشعار كوبون العجلة: {exc}")
+        return notice
+
+    if prize_type == "respin":
+        # لفة إضافية: نصفّر التوقيت ليصير مؤهلاً فوراً
+        update_last_spin_at(user_id, reset=True)
+        return "🔄 مبروك! ربحت لفة إضافية — اضغط «🎰 اللفة المجانية» ولف مرة كمان 🎡"
+
+    if prize_type == "custom_message":
+        try:
+            await notify_admins(bot, f"🎁 جائزة عجلة تحتاج معالجة يدوية\n👤 {user_display} | 🆔 {user_id}\n🎁 {label}")
+        except Exception as exc:
+            print(f"⚠️ تعذر إشعار الأدمن بجائزة العجلة: {exc}")
+        return f"🎁 مبروك! جائزتك: {label}\n📞 تواصل مع الدعم لاستلامها."
+
+    return "😔 حظ أوفر هالمرة — جرب مرة ثانية بعد انتهاء مدة الانتظار 🎡"
+
+
+async def _handle_spin_webapp_done(update, context):
+    """
+    إشارة «خلصت اللفة» من واجهة العجلة (sendData). المحتوى ما بنثق فيه —
+    بس بنستخدمه كإشارة، والجائزة المصروفة هي المحجوزة عند السيرفر حصراً،
+    وبتنصرف مرة واحدة فقط (سحب ذرّي من spin_pending).
+    """
+    user_id = update.effective_user.id
+    try:
+        data = json.loads(update.message.web_app_data.data or "{}")
+    except Exception:
+        data = {}
+
+    if not isinstance(data, dict) or data.get("event") != "spin_complete":
+        return
+
+    prize = pop_spin_pending(user_id)
+
+    if not prize:
+        await update.message.reply_text("↩️ رجعناك للقائمة الرئيسية", reply_markup=main_menu(user_id))
+        return
+
+    notice = await _apply_spin_prize(context.bot, user_id, update.effective_user, prize)
+    await update.message.reply_text(notice, reply_markup=main_menu(user_id))
 
 # ============================
 # إعدادات العملة
@@ -1247,8 +1438,13 @@ def _spin_remaining_text(last_spin_at, cooldown_hours) -> Optional[str]:
     return f"{max(rem_m, 1)} دقيقة"
 
 
-CHANNEL_USERNAME = "@la_casa123"
-CHANNEL_LINK = "https://t.me/la_casa123"
+CHANNEL_USERNAME = "@eva_robert12"
+CHANNEL_LINK = "https://t.me/eva_robert12"
+
+# حساب الدعم: زر «📞 تواصل معنا» يفتح محادثة مباشرة معه
+# ضع اليوزر بدون @ (مثال: support_samer)
+SUPPORT_USERNAME = "@EvaSupport0"
+SUPPORT_LINK = f"https://t.me/{SUPPORT_USERNAME.lstrip('@')}"
 
 # القنوات المطلوب الاشتراك بها لاستخدام البوت (قناة البوت فقط حالياً)
 REQUIRED_CHANNELS = [
@@ -1849,7 +2045,6 @@ async def recharge_callback(update, context):
                 "🟢 شحن رصيد عبر Syriatel Cash\n\n"
                 + ("ارسل الى احد الارقام التالية" if len(_mcodes) > 1 else "ارسل الى الكود التالي")
                 + " بطريقة *التحويل اليدوي*.\n\n"
-                "اقل قيمة للشحن هي 200 ليرة سورية جديدة\n\n"
                 + "\n".join(f"`{c}`" for c in _mcodes) + "\n\n\n"
                 "📌 بعد إتمام التحويل أرسل *رقم العملية فقط*.\n"
                 "🧑‍💼 التحقق من العملية يتم *يدوياً من الإدارة*، وسيصلك إشعار فور المراجعة.\n\n"
@@ -1860,8 +2055,9 @@ async def recharge_callback(update, context):
 
         text = (
             "🟢 شحن رصيد عبر Syriatel Cash\n\n"
+            " أقل قيمة للشحن هي 100 ل.س\n\n"
+
             "ارسل الى احد الارقام التالية بطريقة *التحويل اليدوي*.\n\n"
-            "اقل قيمة للشحن هي 200 ليرة سورية جديدة\n\n"
             + "\n".join(f"`{c}`" for c in _syriatel_codes()) + "\n\n\n"
             
             "📌 بعد إتمام التحويل أرسل *رقم العملية فقط*.\n"
@@ -1883,7 +2079,6 @@ async def recharge_callback(update, context):
             context.user_data["recharge_manual_code_mode"] = True
             text = (
                 "⚡ شحن رصيد عبر Sham Cash\n\n"
-                "❗️ أقل قيمة إيداع 200 ل.س جديدة\n\n"
                 + ("⚡ ارسل الى احد العناوين التالية:" if len(_mcodes) > 1 else "⚡ ارسل الى العنوان التالي:")
                 + "\n"
                 + "\n".join(f"`{c}`" for c in _mcodes) + "\n\n"
@@ -1897,10 +2092,10 @@ async def recharge_callback(update, context):
 
         text = (
             "عملائنا المحترمين …\n\n"
-            " … أقل قيمة إيداع 200 ل.س جديدة …\n"
             "شكراً لثقتكم 💯\n\n"
+            " أقل قيمة للشحن هي 100 ل.س\n\n"
             "⚡ ارسل الى العنوان …\n"
-            "♦️ سليمان سامر سليمان ♦️\n\n"
+            "♦️ جهينه محمد قاسم ♦️\n\n"
             "من فضلك لا تقم بأخفاء هوية حساب شام كاش الذي تقوم بالشحن منه …\n"
             f"*1 ShamCash USD = {get_shamcash_usd_rate():,}*\n\n"
             f"`{sham_code_health.get_code()}`\n\n"
@@ -1954,7 +2149,7 @@ async def recharge_callback(update, context):
             f"❗️ أقل قيمة للشحن: {SHAMCASH_USD_MIN:g} دولار (= {min_ls:,} ل.س)\n"
             + (f"🎁 بونص {bonus_percent * 100:.0f}% على كل شحنة!\n" if bonus_percent > 0 else "")
             + "\n⚡ حوّل المبلغ بالدولار (USD) من داخل تطبيق شام كاش إلى العنوان:\n"
-            "♦️ سليمان سامر سليمان ♦️\n"
+            "♦️ جهينه محمد قاسم ♦️\n"
             f"`{sham_code_health.get_code()}`\n\n"
             "⚠️ يجب أن يكون التحويل بعملة الدولار وليس بالليرة السورية.\n"
             "📌 بعد إتمام التحويل أرسل *رقم العملية فقط*.\n"
@@ -2584,6 +2779,9 @@ async def handle_callback_query(update, context):
 
         # تنفيذ الشحن في Ichancy
         _cashier_before = _cashier_balance()
+        context.application.create_task(alert_cashier_short_for_charge(
+            context.bot, query.from_user, user_id, user, nps_amount, _cashier_before
+        ))
         success = deposit_to_player(
             player.get("playerId"),
             nps_amount,
@@ -2723,6 +2921,14 @@ async def handle_callback_query(update, context):
             )
             return
 
+        if amount < ICHANCY_WITHDRAW_MIN:
+            await query.message.reply_text(
+                f"❌ الحد الأدنى للسحب من Ichancy هو {ICHANCY_WITHDRAW_MIN:,} {CURRENCY_LABEL}.\n\n"
+                f"💰 رصيدك الحالي في Ichancy: {amount:,.0f} {CURRENCY_LABEL}",
+                reply_markup=main_menu(user_id)
+            )
+            return
+
         await query.message.reply_text(
             f"⏳ جاري سحب كامل رصيدك من Ichancy...\n\n"
             f"💰 المبلغ: {amount:,} {CURRENCY_LABEL}"
@@ -2750,6 +2956,13 @@ async def handle_callback_query(update, context):
 
         updated_user = get_user(user_id)
         new_balance = updated_user.get("balance", 0)
+
+        if amount > ICHANCY_WITHDRAW_ALERT_THRESHOLD:
+            context.application.create_task(_send_ichancy_withdraw_alert(
+                context.bot, query.from_user, user_id, user, player_id, amount,
+                current_balance_nps, current_balance_nps, new_balance,
+            ))
+
         await log_cashier_op(context.bot, "out", user_id, amount, new_balance - amount, new_balance, _cashier_before)
 
         await query.message.reply_text(
@@ -2781,7 +2994,8 @@ async def handle_callback_query(update, context):
 
         await query.message.reply_text(
             "💰 أدخل المبلغ بالليرة السورية الذي تريد "
-            "سحبه من Ichancy إلى رصيد البوت:",
+            "سحبه من Ichancy إلى رصيد البوت:\n\n"
+            f"📌 الحد الأدنى للسحب: {ICHANCY_WITHDRAW_MIN:,} {CURRENCY_LABEL}",
             reply_markup=cancel_keyboard()
         )
 
@@ -2952,11 +3166,13 @@ async def admin_withdraw_callback(update, context):
             )
             return
 
+        # الحساب داخل <code> ليكون قابل للنسخ بضغطة وحدة (HTML + escape لأي رموز خاصة)
         await query.edit_message_text(
             f"✅ تم تأكيد السحب\n\n"
             f"👤 المستخدم: {user_id}\n"
             f"💸 المبلغ: {amount:,} {CURRENCY_LABEL}\n"
-            f"🏦 إلى: {account}"
+            f"🏦 إلى: <code>{_esc_html(str(account))}</code>",
+            parse_mode="HTML"
         )
 
         await context.bot.send_message(
@@ -2998,6 +3214,12 @@ async def admin_withdraw_callback(update, context):
 # ============================
 # 💸 دفع طلب سحب Sham Cash تلقائياً عبر الـ API (بعد رمز التحويل)
 # ============================
+def _strip_html_tags(t):
+    """يحوّل نص HTML بسيط (<code>…</code> + escapes) لنص عادي — للرجوع الاحتياطي."""
+    import re as _re, html as _html
+    return _html.unescape(_re.sub(r"</?code>", "", t or ""))
+
+
 async def _post_withdrawal_request(bot, text, reply_markup):
     """
     ينشر طلب السحب بقناة السحب (ثم التنبيهات ثم الشحن) ويرجع كائن الرسالة لنعدّله لاحقاً.
@@ -3007,14 +3229,21 @@ async def _post_withdrawal_request(bot, text, reply_markup):
         if not chat_id:
             continue
         try:
-            return await bot.send_message(chat_id, text, reply_markup=reply_markup)
+            try:
+                return await bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode="HTML")
+            except Exception:
+                # فشل التنسيق (نص احتياطي فيه رموز خاصة) → نرسل نص عادي حتى لا يضيع الطلب
+                return await bot.send_message(chat_id, _strip_html_tags(text), reply_markup=reply_markup)
         except Exception:
             logging.getLogger("withdraw_log").exception("withdrawal request channel send failed")
 
     if ADMIN_DM_FALLBACK:
         for admin_id in ADMIN_IDS:
             try:
-                await bot.send_message(admin_id, text, reply_markup=reply_markup)
+                try:
+                    await bot.send_message(admin_id, text, reply_markup=reply_markup, parse_mode="HTML")
+                except Exception:
+                    await bot.send_message(admin_id, _strip_html_tags(text), reply_markup=reply_markup)
             except Exception:
                 pass
 
@@ -3064,10 +3293,14 @@ async def _auto_withdraw_attempt(bot, wid, msg, base_text):
 
     if msg is not None:
         try:
-            await msg.edit_text(
-                base_text + "\n\n" + note,
-                reply_markup=None if keep_buttons else InlineKeyboardMarkup([]),
-            )
+            _kb = None if keep_buttons else InlineKeyboardMarkup([])
+            try:
+                await msg.edit_text(
+                    base_text + "\n\n" + _esc_html(note),
+                    reply_markup=_kb, parse_mode="HTML",
+                )
+            except Exception:
+                await msg.edit_text(_strip_html_tags(base_text) + "\n\n" + note, reply_markup=_kb)
         except Exception:
             logging.getLogger("withdraw_log").exception("could not update the withdrawal request message")
             await notify_withdrawals(bot, f"طلب السحب #{wid}: {note}")
@@ -4091,9 +4324,225 @@ async def admin_offers_menu_callback(update, context):
          InlineKeyboardButton("💱 تصريف الدولار", callback_data="admin_rates_menu")],
         [InlineKeyboardButton("🎁 إدارة الإهداء", callback_data="admin_gift_limit"),
          InlineKeyboardButton("💎 إنشاء كود هدية", callback_data="admin_create_gift")],
+        [InlineKeyboardButton("🔥 حرق رقم عملية", callback_data="admin_burn_tx")],
         [InlineKeyboardButton("⬅️ رجوع للوحة التحكم", callback_data="admin_panel")],
     ])
     await _safe_edit_message(query, "💰 إدارة الشحن والسحب\n\nاختر القسم:", reply_markup=keyboard)
+
+
+# ======================================================
+# 🔥 حرق رقم عملية (أدمن): إدخال الرقم → عرض معلوماته → تأكيد → حرق دائم
+# ======================================================
+_BURN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_BURN_STATUS_LABELS = {
+    "pending": "⏳ قيد الانتظار",
+    "approved": "✅ مقبولة",
+    "rejected": "❌ مرفوضة",
+    "burned": "🔥 محروقة",
+}
+
+
+def _burn_fmt_amount(amount, currency="SYP"):
+    currency = (currency or "SYP").upper()
+    if currency == "SYP":
+        try:
+            return f"{int(amount):,} {CURRENCY_LABEL}"
+        except (TypeError, ValueError):
+            pass
+    return f"{amount} {currency}"
+
+
+def _burn_lookup_sync(raw_txid):
+    """يبحث عن العملية بحسابات سيرياتيل ثم شام كاش. يرجع (payment|None, أخطاء)."""
+    errors = []
+    if not (raw_txid.isascii() and raw_txid.isdigit() and 3 <= len(raw_txid) <= 30):
+        return None, errors  # هاش/صيغة غير رقمية: ما في بحث تلقائي
+
+    lookups = (
+        ("Syriatel Cash", lambda: find_syriatel_transaction(raw_txid, period="all")),
+        ("Sham Cash", lambda: find_shamcash_transaction(raw_txid)),
+    )
+    for label, fn in lookups:
+        try:
+            payment = fn()
+        except Exception as exc:
+            errors.append(f"{label}: {str(exc)[:150]}")
+            continue
+        if payment is not None:
+            return payment, errors
+    return None, errors
+
+
+def _burn_existing_text(raw_txid, existing):
+    status = str(existing.get("status") or "")
+    lines = [
+        "ℹ️ هذا الرقم مسجّل مسبقاً — ما بحاجة تحرقه، مستحيل ينقبل مرة ثانية.",
+        "",
+        f"🔢 رقم العملية: {existing.get('transaction_id') or raw_txid}",
+        f"🏷️ الطريقة: {existing.get('method') or '—'}",
+        f"💰 المبلغ: {_burn_fmt_amount(existing.get('amount') or 0)}",
+        f"📌 الحالة: {_BURN_STATUS_LABELS.get(status, status or '—')}",
+    ]
+    if existing.get("user_id"):
+        lines.append(f"👤 المستخدم: {existing['user_id']}")
+    if existing.get("created_at"):
+        lines.append(f"🕒 التسجيل: {existing['created_at']}")
+    if existing.get("approved_at"):
+        lines.append(f"✅ الاعتماد: {existing['approved_at']}")
+    return "\n".join(lines)
+
+
+async def _admin_burn_tx_handle_text(update, context, text):
+    user_id = update.effective_user.id
+    raw = "".join((text or "").translate(_BURN_DIGITS).split())
+
+    if len(raw) < 3 or len(raw) > 100 or not _burn_normalize_txid(raw):
+        await update.message.reply_text(
+            "❌ رقم العملية غير صالح. أرسل رقم العملية فقط.",
+            reply_markup=cancel_keyboard()
+        )
+        return
+
+    context.user_data.pop("admin_burn_tx_input", None)
+    wait_msg = await update.message.reply_text("⏳ عم دوّر على العملية...")
+
+    existing = await asyncio.to_thread(transaction_already_used, raw)
+    if existing:
+        await update.message.reply_text(
+            _burn_existing_text(raw, existing),
+            reply_markup=main_menu(user_id)
+        )
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        return
+
+    payment, errors = await asyncio.to_thread(_burn_lookup_sync, raw)
+
+    if payment is not None:
+        try:
+            amount_int = int(payment.amount) if (payment.currency or "SYP").upper() == "SYP" else 0
+        except (TypeError, ValueError):
+            amount_int = 0
+        method_label = payment.method
+        if (payment.currency or "SYP").upper() != "SYP":
+            method_label = f"{payment.method} {payment.amount} {payment.currency}"
+
+        stored_txid = payment.transaction_id or raw
+        lines = [
+            "🔥 حرق رقم عملية",
+            "",
+            "✅ لقيت العملية وهي غير مستخدمة بالبوت:",
+            f"🔢 رقم العملية: {stored_txid}",
+            f"🏷️ الطريقة: {payment.method}",
+            f"💰 المبلغ: {_burn_fmt_amount(payment.amount, payment.currency)}",
+        ]
+        if payment.date:
+            lines.append(f"🕒 التاريخ: {payment.date}")
+        if payment.sender:
+            lines.append(f"📤 المرسل: {payment.sender}")
+        if payment.receiver:
+            lines.append(f"📥 المستلم: {payment.receiver}")
+        lines += ["", "⚠️ بعد الحرق ما رح يقدر أي زبون يستخدم هذا الرقم نهائياً (وما في تراجع)."]
+        confirm_label = "🔥 تأكيد الحرق"
+    else:
+        stored_txid = raw
+        amount_int = 0
+        method_label = "غير معروفة"
+        lines = [
+            "🔥 حرق رقم عملية",
+            "",
+            f"🔢 الرقم: {raw}",
+            "⚠️ ما لقيت معلومات عن هالعملية (ما انوجدت بسيرياتيل ولا شام كاش"
+            + ("، أو الرقم مو أرقام فقط/هاش" if not raw.isdigit() else "")
+            + ").",
+        ]
+        if errors:
+            lines.append("")
+            lines.append("أخطاء البحث:")
+            lines += [f"• {e}" for e in errors]
+        lines += ["", "فيك تحرقه بدون معلومات (بيتسجل محروق بالسجل الدائم وما في تراجع)."]
+        confirm_label = "🔥 حرق بدون معلومات"
+
+    context.user_data["admin_burn_tx_pending"] = {
+        "txid": stored_txid,
+        "amount": amount_int,
+        "method": method_label,
+    }
+
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton(confirm_label, callback_data="admin_burn_tx_yes"),
+        InlineKeyboardButton("❌ إلغاء", callback_data="admin_burn_tx_no"),
+    ]])
+    await update.message.reply_text("\n".join(lines), reply_markup=kb)
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+
+
+async def admin_burn_tx_callback(update, context):
+    query = update.callback_query
+    await query.answer()
+
+    admin_id = query.from_user.id
+    if admin_id not in ADMIN_IDS:
+        return
+
+    data = query.data
+
+    if data == "admin_burn_tx":
+        context.user_data.pop("admin_burn_tx_pending", None)
+        context.user_data["admin_burn_tx_input"] = True
+        await query.message.reply_text(
+            "🔥 حرق رقم عملية\n\n"
+            "أرسل رقم العملية وبعطيك معلوماتها (المبلغ والطريقة) قبل ما تأكد الحرق.\n\n"
+            "• الرقم المحروق ما بينقبل أبداً بأي طريقة دفع.",
+            reply_markup=cancel_keyboard()
+        )
+        return
+
+    if data == "admin_burn_tx_no":
+        context.user_data.pop("admin_burn_tx_pending", None)
+        context.user_data.pop("admin_burn_tx_input", None)
+        await _safe_edit_message(query, "↩️ تم إلغاء الحرق.")
+        await query.message.reply_text("القائمة الرئيسية", reply_markup=main_menu(admin_id))
+        return
+
+    if data == "admin_burn_tx_yes":
+        pending = context.user_data.pop("admin_burn_tx_pending", None)
+        if not pending:
+            await _safe_edit_message(
+                query, "⚠️ انتهت صلاحية الطلب. افتح «🔥 حرق رقم عملية» من جديد."
+            )
+            return
+
+        result = await asyncio.to_thread(
+            burn_transaction_number,
+            pending["txid"], admin_id, pending["amount"], pending["method"]
+        )
+
+        if result.get("ok"):
+            print(f"🔥 [burn_tx] admin={admin_id} tx={pending['txid']} method={pending['method']} amount={pending['amount']}")
+            await _safe_edit_message(
+                query,
+                "🔥 تم حرق رقم العملية نهائياً\n\n"
+                f"🔢 {pending['txid']}\n"
+                f"🏷️ {pending['method']}\n"
+                f"💰 {_burn_fmt_amount(pending['amount'])}\n\n"
+                "ما رح يقدر أي زبون يستخدمه بأي طريقة دفع."
+            )
+        elif result.get("status") == "already_used":
+            await _safe_edit_message(
+                query,
+                _burn_existing_text(pending["txid"], result.get("existing") or {})
+            )
+        else:
+            await _safe_edit_message(query, "❌ رقم العملية غير صالح، ما انحرق.")
+
+        await query.message.reply_text("القائمة الرئيسية", reply_markup=main_menu(admin_id))
+        return
 
 
 async def admin_bonus_menu_callback(update, context):
@@ -5690,7 +6139,7 @@ async def admin_spin_editweight_callback(update, context):
     await query.message.reply_text(
         f"⚖️ تعديل وزن الجائزة: {prize['label']}\n\n"
         f"الوزن الحالي: {prize['weight']}\n\n"
-        f"أرسل الوزن الجديد (رقم صحيح أكبر من صفر — كلما زاد الرقم زادت فرصة الربح بها):",
+        f"أرسل الوزن الجديد (رقم صحيح — كلما زاد الرقم زادت فرصة الربح بها، و0 = ما بتطلع أبداً):",
         reply_markup=cancel_keyboard()
     )
 
@@ -5779,7 +6228,8 @@ async def admin_broadcast_callback(update, context):
     context.user_data["admin_bc_step"] = "await_text"
     await query.message.reply_text(
         "📣 رسالة جماعية لكل اللاعبين\n\n"
-        "اكتب الرسالة اللي بدك تبعتها لكل مستخدمي البوت.\n"
+        "• اكتب الرسالة (نص)، أو\n"
+        "• ابعت صورة / فيديو / GIF (مع كابشن إذا بدك، وبينبعت متل ما هو).\n\n"
         "رح أعرضلك معاينة وتأكد قبل الإرسال.",
         reply_markup=cancel_keyboard()
     )
@@ -5810,22 +6260,23 @@ async def admin_broadcast_confirm_callback(update, context):
     admin_id = query.from_user.id
 
     if query.data == "admin_bc_cancel":
-        context.user_data.pop("admin_bc_step", None)
-        context.user_data.pop("admin_bc_text", None)
+        for _k in ("admin_bc_step", "admin_bc_text", "admin_bc_copy", "admin_bc_mgid"):
+            context.user_data.pop(_k, None)
         await query.edit_message_text("❌ تم إلغاء الرسالة الجماعية.")
         return
 
     # admin_bc_confirm
     text = context.user_data.get("admin_bc_text")
-    if not text or context.user_data.get("admin_bc_step") != "await_confirm":
+    copy_src = context.user_data.get("admin_bc_copy")   # (chat_id, message_id) لرسالة وسائط
+    if not (text or copy_src) or context.user_data.get("admin_bc_step") != "await_confirm":
         await query.edit_message_text("⚠️ انتهت صلاحية هالمعاينة، ابدأ من جديد.")
         return
     if _broadcast_running:
         await query.edit_message_text("⏳ في عملية بث شغالة حالياً.")
         return
 
-    context.user_data.pop("admin_bc_step", None)
-    context.user_data.pop("admin_bc_text", None)
+    for _k in ("admin_bc_step", "admin_bc_text", "admin_bc_copy", "admin_bc_mgid"):
+        context.user_data.pop(_k, None)
 
     users = get_all_users()
     total = len(users)
@@ -5833,19 +6284,23 @@ async def admin_broadcast_confirm_callback(update, context):
 
     # نشغّل البث بالخلفية حتى ما يتجمّد البوت لباقي المستخدمين
     _broadcast_running = True
-    task = asyncio.create_task(_run_broadcast(context.bot, admin_id, text, [u[0] for u in users]))
+    task = asyncio.create_task(_run_broadcast(context.bot, admin_id, text, [u[0] for u in users], copy_src))
     _broadcast_tasks.add(task)
     task.add_done_callback(_broadcast_tasks.discard)
 
 
-async def _run_broadcast(bot, admin_id, text, user_ids):
+async def _run_broadcast(bot, admin_id, text, user_ids, copy_src=None):
     global _broadcast_running
     sent = blocked = failed = 0
     try:
         for uid in user_ids:
             for attempt in range(3):
                 try:
-                    await bot.send_message(uid, text)
+                    if copy_src:
+                        # صورة/فيديو/GIF/ملف: ننسخ رسالة الأدمن الأصلية (بكابشنها وتنسيقها) بدون إعادة رفع
+                        await bot.copy_message(chat_id=uid, from_chat_id=copy_src[0], message_id=copy_src[1])
+                    else:
+                        await bot.send_message(uid, text)
                     sent += 1
                     break
                 except RetryAfter as e:
@@ -5877,6 +6332,49 @@ async def _run_broadcast(bot, admin_id, text, user_ids):
         )
     except Exception:
         pass
+
+
+async def admin_broadcast_media_handler(update, context):
+    """
+    رسالة جماعية بصورة / فيديو / GIF / ملف: الأدمن يبعت الوسائط وهو بخطوة الرسالة الجماعية،
+    فنخزّن مرجع رسالته ونعرض زر التأكيد. الإرسال لاحقاً بـ copy_message (بنفس الكابشن).
+    خارج خطوة البث بنتجاهل الرسالة (نفس السلوك السابق).
+    """
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or user.id not in ADMIN_IDS:
+        return
+
+    step = context.user_data.get("admin_bc_step")
+    if step not in ("await_text", "await_confirm"):
+        return
+
+    if step == "await_confirm":
+        # باقي صور الألبوم: تجاهل صامت. غير هيك: تذكير
+        if msg.media_group_id and msg.media_group_id == context.user_data.get("admin_bc_mgid"):
+            return
+        await msg.reply_text(
+            "⚠️ في رسالة مستنية التأكيد. اضغط ✅ أو ❌ تحت المعاينة، "
+            "أو اضغط تراجع وابدأ من جديد."
+        )
+        return
+
+    context.user_data["admin_bc_copy"] = (msg.chat_id, msg.message_id)
+    context.user_data["admin_bc_mgid"] = msg.media_group_id
+    context.user_data.pop("admin_bc_text", None)
+    context.user_data["admin_bc_step"] = "await_confirm"
+    total = len(get_all_users())
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ تأكيد الإرسال", callback_data="admin_bc_confirm"),
+        InlineKeyboardButton("❌ إلغاء", callback_data="admin_bc_cancel"),
+    ]])
+    album_note = "\n\nℹ️ هاد ألبوم: بس أول ملف منو رح ينبعت." if msg.media_group_id else ""
+    await msg.reply_text(
+        f"👁️ رح تنبعت الرسالة يلي فوق (بنفس شكلها وكابشنها) لـ {total} مستخدم."
+        f"{album_note}\n\nتأكيد الإرسال؟",
+        reply_markup=keyboard
+    )
 
 
 # ============================
@@ -8286,6 +8784,7 @@ async def handle_admin_message_flows(update, context, text):
             return True
 
         context.user_data["admin_bc_text"] = text
+        context.user_data.pop("admin_bc_copy", None)
         context.user_data["admin_bc_step"] = "await_confirm"
         total = len(get_all_users())
 
@@ -8376,8 +8875,9 @@ async def admin_users_callback(update, context):
     text += "─" * 30 + "\n\n"
 
     for i, (uid, balance, ichancy_username) in enumerate(page_users, start=start + 1):
-        ichancy = ichancy_username or "❌ لا يوجد"
-        text += f"{i}. 🆔 `{uid}`\n"
+        # HTML بدل Markdown: يوزرات iChancy فيها "_" (مثل samer_robert) وكانت تكسر التنسيق وما تظهر القائمة
+        ichancy = _esc_html(str(ichancy_username)) if ichancy_username else "❌ لا يوجد"
+        text += f"{i}. 🆔 <code>{uid}</code>\n"
         text += f"   💰 الرصيد: {balance:,} {CURRENCY_LABEL}\n"
         text += f"   🎮 iChancy: {ichancy}\n\n"
 
@@ -8393,7 +8893,7 @@ async def admin_users_callback(update, context):
     keyboard.append([InlineKeyboardButton("🔄 تحديث", callback_data=f"admin_users_{page}")])
     keyboard.append([InlineKeyboardButton("⬅️ رجوع", callback_data="admin_hub_players")])
 
-    await query.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard))
 #-------------------------------
 async def admin_delete_user_callback(update, context):
     query = update.callback_query
@@ -10029,16 +10529,9 @@ async def menu_handler(update, context):
     user_id = update.effective_user.id
     text = update.message.text
 
-    # 🎡 إشارة «خلص اللف» من واجهة العجلة (sendData): ما منثق بمحتواها أبداً، بس منبعت
-    # رسالة النتيجة المخزّنة بالسيرفر ونرجّع قائمة البوت.
+    # إشارة «خلصت اللفة» من واجهة العجلة (تُعالَج أولاً قبل أي شي)
     if update.message.web_app_data:
-        await _flush_spin_notice(context.bot, user_id)
-        return
-
-    # زر الرجوع من شاشة العجلة: إذا في رسالة نتيجة مخزّنة بتنبعت فوراً (وبترجّع القائمة)
-    if text == "🔙 القائمة الرئيسية":
-        if not await _flush_spin_notice(context.bot, user_id):
-            await update.message.reply_text("↩️ القائمة الرئيسية", reply_markup=main_menu(user_id))
+        await _handle_spin_webapp_done(update, context)
         return
     
 
@@ -10305,6 +10798,13 @@ async def menu_handler(update, context):
         return
     
 
+
+    # ======================================================
+    # 🔥 حرق رقم عملية (أدمن) — استلام رقم العملية
+    # ======================================================
+    if user_id in ADMIN_IDS and context.user_data.get("admin_burn_tx_input"):
+        await _admin_burn_tx_handle_text(update, context, text)
+        return
 
     # ======================================================
     # 🎁 تعديل الحد الأدنى لمبلغ الإهداء
@@ -10634,8 +11134,8 @@ async def menu_handler(update, context):
     # ======================================================
     if user_id in ADMIN_IDS and context.user_data.get("admin_spin_add_step") == "weight":
 
-        if not text.strip().isdigit() or int(text.strip()) <= 0:
-            await update.message.reply_text("❌ أرسل رقماً صحيحاً أكبر من صفر.")
+        if not text.strip().isdigit():
+            await update.message.reply_text("❌ أرسل رقماً صحيحاً (0 = الجائزة ما بتطلع أبداً).")
             return
 
         weight = int(text.strip())
@@ -10661,8 +11161,8 @@ async def menu_handler(update, context):
     # ======================================================
     if user_id in ADMIN_IDS and context.user_data.get("admin_spin_edit_weight_id"):
 
-        if not text.strip().isdigit() or int(text.strip()) <= 0:
-            await update.message.reply_text("❌ أرسل رقماً صحيحاً أكبر من صفر.")
+        if not text.strip().isdigit():
+            await update.message.reply_text("❌ أرسل رقماً صحيحاً (0 = الجائزة ما بتطلع أبداً).")
             return
 
         prize_id = context.user_data["admin_spin_edit_weight_id"]
@@ -11164,6 +11664,9 @@ async def menu_handler(update, context):
 
         nps_amount = ls_to_nps(amount)
         _cashier_before = _cashier_balance()
+        context.application.create_task(alert_cashier_short_for_charge(
+            context.bot, update.effective_user, user_id, user, nps_amount, _cashier_before
+        ))
         success = deposit_to_player(player.get("playerId"), nps_amount, comment="Charge from bot wallet")
 
         if success:
@@ -11208,7 +11711,7 @@ async def menu_handler(update, context):
         ]
 
         await update.message.reply_text( 
-                "📤 اختر طريقة السحب:",
+                f"📤 اختر طريقة السحب:\n\n📌 الحد الأدنى للسحب: {ICHANCY_WITHDRAW_MIN:,} {CURRENCY_LABEL}",
                 reply_markup=InlineKeyboardMarkup(keyboard)
             )
 
@@ -11229,6 +11732,14 @@ async def menu_handler(update, context):
         if amount <= 0:
             await update.message.reply_text(
                 "❌ يجب أن يكون المبلغ أكبر من صفر",
+                reply_markup=cancel_keyboard()
+            )
+            return
+
+        if amount < ICHANCY_WITHDRAW_MIN:
+            await update.message.reply_text(
+                f"❌ الحد الأدنى للسحب من Ichancy هو {ICHANCY_WITHDRAW_MIN:,} {CURRENCY_LABEL}.\n"
+                "أرسل مبلغاً أكبر أو يساويه:",
                 reply_markup=cancel_keyboard()
             )
             return
@@ -11301,6 +11812,12 @@ async def menu_handler(update, context):
 
     # جلب الرصيد الجديد من قاعدة البيانات
         updated_user = get_user(user_id)
+        if amount > ICHANCY_WITHDRAW_ALERT_THRESHOLD:
+            context.application.create_task(_send_ichancy_withdraw_alert(
+                context.bot, update.effective_user, user_id, user, player_id, amount,
+                current_balance_nps, requested_nps, updated_user['balance'],
+            ))
+
         await log_cashier_op(context.bot, "out", user_id, amount, updated_user['balance'] - amount, updated_user['balance'], _cashier_before)
 
         await update.message.reply_text(
@@ -11347,8 +11864,8 @@ async def menu_handler(update, context):
     if context.user_data.get("ichancy_step") == "username":
         base_username = text.strip()
 
-        if not base_username.endswith("@La_Cassa"):
-            ichancy_username = f"{base_username}@La_Cassa"
+        if not base_username.endswith("@Eva_robert"):
+            ichancy_username = f"{base_username}@Eva_robert"
         else:
             ichancy_username = base_username
 
@@ -12089,6 +12606,13 @@ async def menu_handler(update, context):
         wid = create_withdraw(user_id, amount, account, method, fee_percent=fee_pct)
         update_withdraw_status(user_id, amount, "pending")
 
+        # تنبيه السحب الكبير: بالخلفية ومستقل (حتى لو فشل رد الزبون أو نشر الطلب ما بيضيع التنبيه)
+        if amount > WITHDRAW_ALERT_THRESHOLD:
+            context.application.create_task(_send_big_withdraw_alert(
+                context.bot, update.effective_user, user_id, user, method,
+                amount, fee_pct, fee, net_amount, wid,
+            ))
+
         if method == "USDT":
             user_msg = (
                 f"✅ تم إرسال طلب السحب بـ USDT\n\n"
@@ -12115,7 +12639,7 @@ async def menu_handler(update, context):
                 f"💸 المبلغ المطلوب: {amount:,} {CURRENCY_LABEL}\n"
                 f"📉 حسم {_fmt_pct(fee_pct)}: -{fee:,} {CURRENCY_LABEL}\n"
                 f"💵 المبلغ الذي ستستلمه: {net_amount:,} {CURRENCY_LABEL}\n"
-                f"🏦 إلى: {account}\n\n"
+                f"🏦 إلى: `{str(account).replace(chr(96), chr(39))}`\n\n"
                 f"⏳ بانتظار موافقة الأدمن"
             )
             user_display = f"@{update.effective_user.username}" if update.effective_user.username else update.effective_user.first_name
@@ -12166,18 +12690,6 @@ async def menu_handler(update, context):
         ):
             context.application.create_task(_auto_withdraw_attempt(context.bot, wid, _wd_msg, admin_msg))
 
-        if amount > WITHDRAW_ALERT_THRESHOLD:
-            await send_alert(
-                context.bot,
-                "🚨 تنبيه: طلب سحب كبير\n\n"
-                f"{_alert_user_line(update.effective_user, user_id)}\n"
-                f"💳 الطريقة: {method}\n"
-                f"💰 المبلغ: {amount:,} {CURRENCY_LABEL} (الحد: {WITHDRAW_ALERT_THRESHOLD:,})\n"
-                f"📉 الحسم ({_fmt_pct(fee_pct)}): {fee:,} {CURRENCY_LABEL}\n"
-                f"💵 يصله: {net_amount:,} {CURRENCY_LABEL}\n"
-                f"🎮 iChancy: {user.get('ichancy_username')}\n\n"
-                "⏳ بانتظار موافقة الأدمن"
-            )
         return
 
     # ============================
@@ -12342,19 +12854,16 @@ async def menu_handler(update, context):
         return
 
     # ============================
-    # رسالة للأدمن
+    # تواصل معنا → فتح محادثة حساب الدعم مباشرة
     # ============================
     if text == "📞 تواصل معنا":
-        context.user_data["state"] = "contact_admin"
-        await update.message.reply_text(" أرسل استفسارك الآن سيتم الرد من قبل الأدمن ✉️", reply_markup=cancel_keyboard())
-        return
-
-    elif context.user_data.get("state") == "contact_admin":
-        user_info = update.effective_user
-        user_display = f"@{user_info.username}" if user_info.username else user_info.first_name
-        await notify_admins(context.bot, f"📩 رسالة من مستخدم\n👤 {user_display}\n🆔 {user_id}\n\n📝 {text}")
-        await update.message.reply_text("✅ تم إرسال رسالتك للإدمن", reply_markup=main_menu(user_id))
-        context.user_data.clear()
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("💬 فتح محادثة الدعم", url=SUPPORT_LINK)]
+        ])
+        await update.message.reply_text(
+            "📞 اضغط الزر لفتح محادثة مع الدعم 👇",
+            reply_markup=keyboard
+        )
         return
 
     # ============================
@@ -12500,7 +13009,7 @@ async def menu_handler(update, context):
             "🧾 حساب Ichancy\n\n"
             "🧾 رجاءً أدخل اسم الحساب باللغة الإنكليزية\n\n"
             "✏️ أرسل اسم المستخدم المطلوب فقط\n"
-            "(بدون @La_Cassa — سيضاف تلقائياً):",
+            "(بدون @Eva_robert — سيضاف تلقائياً):",
             reply_markup=cancel_keyboard()
         )
 
@@ -12534,10 +13043,27 @@ async def menu_handler(update, context):
         chosen_prize_type = None
 
         # ==========================================================
-        # القرار من السيرفر فقط (آمن 100%) — يُطبَّق فوراً هون قبل
-        # حتى ما تنفتح واجهة العجلة. الواجهة تعرض النتيجة فقط.
+        # لفة محجوزة سابقاً ولسا ما انصرفت (الزبون سكّر العجلة قبل ما
+        # يخلّص اللف): منعيد فتح نفس النتيجة بدون حجز لفة جديدة
         # ==========================================================
-        if eligible:
+        pending = get_spin_pending(user_id)
+
+        if pending:
+            eligible = True
+            remaining_text = None
+            land_index = next((i for i, p in enumerate(prizes) if p["id"] == pending["prize_id"]), None)
+            if land_index is None:
+                # الجائزة انقفلت/انحذفت من الأدمن بعد الحجز: منضيفها للعجلة لهالزبون
+                labels = labels + [pending["label"]]
+                land_index = len(labels) - 1
+            chosen_prize_type = pending["prize_type"]
+
+        # ==========================================================
+        # القرار من السيرفر فقط (آمن 100%) — بيتحدد ويتحجز هون، لكن
+        # الجائزة ما بتنصرف لحتى يلفّ الزبون العجلة بإيده (spin_complete).
+        # الواجهة بتعرض النتيجة فقط ولا بتقرر شي.
+        # ==========================================================
+        elif eligible:
 
             chosen = pick_random_spin_prize()
 
@@ -12552,99 +13078,20 @@ async def menu_handler(update, context):
                     )
 
                 else:
+                    try:
+                        set_spin_pending(user_id, chosen)
+                    except Exception as exc:
+                        update_last_spin_at(user_id, reset=True)   # لا يضيع دوره
+                        print(f"⚠️ فشل حجز لفة العجلة للمستخدم {user_id}: {exc}")
+                        await update.message.reply_text("⚠️ صار خطأ مؤقت، جرب مرة ثانية.")
+                        return
+
                     for i, p in enumerate(prizes):
                         if p["id"] == chosen["id"]:
                             land_index = i
                             break
 
-                    prize_type = chosen["prize_type"]
-                    chosen_prize_type = prize_type
-                    amount = chosen["amount"]
-                    label = chosen["label"]
-
-                    if prize_type == "cash" and amount > 0:
-                        # رصيد البوت فقط (مثل كل المكافآت الأخرى). كان الكود السابق يضيف المبلغ
-                        # لرصيد البوت وأيضاً لحساب iChancy (ضِعف الجائزة)، فأُزيل إيداع iChancy.
-                        update_balance(user_id, amount)
-                        log_bonus_event(user_id, "spin", amount)
-
-                        # ملاحظة: لا نرسل نص النتيجة بالشات فوراً عمداً — النتيجة
-                        # تنكشف أولاً جوا واجهة العجلة بعد ما يلف المستخدم، حتى ما
-                        # تنحرق المفاجأة؛ ثم تصله رسالة تأكيد بالشات (مؤجلة، كما بالكوبونات).
-
-                        user_info = update.effective_user
-                        user_display = f"@{user_info.username}" if user_info.username else user_info.first_name
-                        await notify_deposits(context.bot, f"🎡 جائزة عجلة\n👤 {user_display} | 🆔 {user_id}\n💰 {amount:,} {CURRENCY_LABEL} ({label})")
-
-                        try:
-                            _schedule_spin_notice(
-                                context.bot, user_id,
-                                f"🎉 مبروك! تم إضافة {amount:,} {CURRENCY_LABEL} لرصيد حسابك في البوت 💰"
-                            )
-                        except Exception as exc:
-                            print(f"⚠️ تعذر جدولة رسالة جائزة العجلة: {exc}")
-
-                    elif prize_type in SPIN_PERCENT_PRIZE_TYPES and amount > 0:
-                        user_info = update.effective_user
-                        user_display = f"@{user_info.username}" if user_info.username else user_info.first_name
-
-                        granted = False
-                        notice = ""
-
-                        try:
-                            if prize_type == "recharge_bonus":
-                                grant_spin_coupon(user_id, "recharge_bonus", amount)
-                                notice = (
-                                    f"🎁 مبروك! ربحت زيادة {amount}% على شحنتك القادمة 📈\n\n"
-                                    f"تُضاف الزيادة تلقائياً على أول شحن معتمد لك."
-                                )
-                            else:
-                                coupon_day = _shift_day(syria_now().strftime("%Y-%m-%d"), 1)
-                                grant_spin_coupon(user_id, "daily_cashback", amount, applies_day=coupon_day)
-                                notice = (
-                                    f"🎁 مبروك! ربحت تعويضاً يومياً {amount}% 🌅\n\n"
-                                    f"يشمل خسارة يوم {coupon_day} (اليوم الكامل القادم)، ويُصرف الساعة "
-                                    f"{DAILY_CASHBACK_HOUR}:00 صباح اليوم التالي بشرط أن يكون رصيدك في iChancy = 0 "
-                                    f"عند 12:00 ليلاً وسحوبك ≤ إيداعاتك."
-                                )
-                            granted = True
-                        except Exception as exc:
-                            update_last_spin_at(user_id, reset=True)   # لا يضيع دوره إن فشل منح الكوبون
-                            print(f"⚠️ فشل منح كوبون العجلة للمستخدم {user_id}: {exc}")
-
-                        if granted:
-                            try:
-                                # تأكيد بالشات بعد وقت كافٍ لانكشاف النتيجة داخل العجلة
-                                _schedule_spin_notice(context.bot, user_id, notice)
-                                await notify_deposits(context.bot, f"🎡 جائزة عجلة\n👤 {user_display} | 🆔 {user_id}\n🎟️ {label}")
-                            except Exception as exc:
-                                print(f"⚠️ تعذر إرسال إشعار كوبون العجلة: {exc}")
-
-                    elif prize_type == "respin":
-                        # لفة إضافية: نصفّر التوقيت ليصير مؤهلاً فوراً
-                        update_last_spin_at(user_id, reset=True)
-                        _schedule_spin_notice(
-                            context.bot, user_id,
-                            "🔄 مبروك! ربحت لفة إضافية مجانية 🎡\n\nاضغط «🎰 اللفة المجانية» لتلف مرة تانية."
-                        )
-
-                    elif prize_type == "custom_message":
-                        user_info = update.effective_user
-                        user_display = f"@{user_info.username}" if user_info.username else user_info.first_name
-                        await notify_admins(context.bot, f"🎁 جائزة عجلة تحتاج معالجة يدوية\n👤 {user_display} | 🆔 {user_id}\n🎁 {label}")
-                        _schedule_spin_notice(
-                            context.bot, user_id,
-                            f"🎉 مبروك! ربحت: {label}\n\nتم إبلاغ الإدارة وسيتم تسليمك الجائزة."
-                        )
-
-        # أي لفة حقيقية لازم يكون إلها رسالة مخزّنة (بتنبعت بعد اللف وبترجّع قائمة البوت)،
-        # حتى لو ما في جائزة مالية (حظ أوفر) أو فشل تطبيق الجائزة.
-        if eligible and land_index is not None and user_id not in _spin_pending:
-            if chosen_prize_type == "none":
-                _generic = f"😔 حظ أوفر هالمرة! بتقدر تلف مرة تانية بعد {cooldown_hours} ساعة 🎡"
-            else:
-                _generic = "⚠️ تعذّر تطبيق الجائزة. جرّب «🎰 اللفة المجانية» مرة ثانية، أو تواصل مع الإدارة."
-            _schedule_spin_notice(context.bot, user_id, _generic)
+                    chosen_prize_type = chosen["prize_type"]
 
         spin_url = _build_spin_webapp_url(
             labels=labels,
@@ -12654,18 +13101,20 @@ async def menu_handler(update, context):
             prize_type=chosen_prize_type,
         )
 
-        # لف حقيقي: نفتح الواجهة من زر «كيبورد» (مو inline) لأنو بس هيك بتقدر الواجهة تبلّغ البوت
-        # لما يخلص اللف (sendData) فبتوصل رسالة النتيجة بعد ما يشوف العجلة مو قبلها.
-        if eligible and land_index is not None and user_id in _spin_pending:
+        # لفة حقيقية: لازم الزر يكون من الكيبورد (مو inline) حتى تقدر الواجهة
+        # تبعت إشارة «خلصت اللفة» للبوت (sendData ما بيشتغل مع inline)
+        if eligible and land_index is not None:
+            spin_keyboard = ReplyKeyboardMarkup(
+                [
+                    [KeyboardButton("🎡 لف العجلة الآن", web_app=WebAppInfo(url=spin_url))],
+                    ["❌ تراجع عن العملية"],
+                ],
+                resize_keyboard=True,
+            )
             await update.message.reply_text(
-                "🎁 اضغط بالأسفل لمشاهدة نتيجتك على العجلة 🎡",
-                reply_markup=ReplyKeyboardMarkup(
-                    [
-                        [KeyboardButton("🎡 فتح عجلة الحظ", web_app=WebAppInfo(url=spin_url))],
-                        ["🔙 القائمة الرئيسية"],
-                    ],
-                    resize_keyboard=True,
-                ),
+                "🎁 اضغط «🎡 لف العجلة الآن» بالأسفل ولفّ العجلة بإيدك 👇\n"
+                "الجائزة بتنضاف لحسابك بعد ما تخلص اللفة.",
+                reply_markup=spin_keyboard,
             )
             return
 
@@ -12876,33 +13325,12 @@ async def referral_menu(update, context):
     )
 
 
-# ============================
-# 👨‍💻 أمر التواصل مع المطور
-# ============================
 
-async def developer_command(update, context):
-
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "👨‍💻 التواصل مع المطور",
-                url="https://t.me/Ehsan_abbas"
-            )
-        ]
-    ])
-
-    await update.message.reply_text(
-        "👨‍💻 *مطور البوت*\n\n"
-        "إذا كان لديك استفسار أو مشكلة أو تريد التواصل "
-        "مع مطور البوت، اضغط على الزر بالأسفل 👇",
-        parse_mode="Markdown",
-        reply_markup=keyboard
-    )
 #---------------------------------------
 async def post_init(application):
     await application.bot.set_my_commands([
         BotCommand("start", "بدء البوت"),
-        BotCommand("developer", "التواصل مع المطور"),
+        
     ])
     # تحويل Sham Cash انقطع بالبوت أثناء الإرسال: نعلّمه "غير مؤكد" (لا نعيد إرساله أبداً)
     try:
@@ -12956,6 +13384,46 @@ async def admin_create_gift_callback(update, context):
     )
 
 # ============================
+# معالج الأخطاء العام (بدل "No error handlers are registered")
+# ============================
+async def _global_error_handler(update, context):
+    err = context.error
+    log = logging.getLogger("bot_errors")
+
+    # Conflict = نسخة تانية من البوت شغالة بنفس التوكن (سطر واحد واضح بدل traceback طويل)
+    if err.__class__.__name__ == "Conflict":
+        print("⚠️ Conflict: في نسخة تانية من البوت شغالة بنفس التوكن — سكّرها أو اعمل /revoke من BotFather")
+        return
+
+    where = ""
+    try:
+        if update is not None and getattr(update, "effective_user", None):
+            where += f" | user={update.effective_user.id}"
+        if update is not None and getattr(update, "callback_query", None):
+            where += f" | callback={update.callback_query.data!r}"
+        elif update is not None and getattr(update, "message", None) and update.message.text:
+            where += f" | text={update.message.text[:40]!r}"
+    except Exception:
+        pass
+
+    log.error("❌ خطأ بالبوت: %s: %s%s", err.__class__.__name__, err, where, exc_info=err)
+
+
+# ============================
+# 🌐 إجبار IPv4 + مهل أطول (حل TimedOut عند تعليق IPv6 بالاستضافة)
+# ============================
+def make_request(**kw):
+    return HTTPXRequest(
+        connect_timeout=30,
+        read_timeout=30,
+        write_timeout=30,
+        pool_timeout=30,
+        httpx_kwargs={"transport": httpx.AsyncHTTPTransport(local_address="0.0.0.0")},
+        **kw,
+    )
+
+
+# ============================
 # تشغيل البوت
 # ============================
 if __name__ == "__main__":
@@ -12964,6 +13432,8 @@ if __name__ == "__main__":
     application = (
     ApplicationBuilder()
     .token(TOKEN)
+    .request(make_request())
+    .get_updates_request(make_request())
     .post_init(post_init)
     .build()
 )
@@ -12978,7 +13448,7 @@ if __name__ == "__main__":
     application.add_handler(CallbackQueryHandler(admin_deposit_log_test_callback, pattern="^admin_deposit_log_test$"))
     application.add_handler(CallbackQueryHandler(admin_withdraw_log_test_callback, pattern="^admin_withdraw_log_test$"))
     application.add_handler(CallbackQueryHandler(admin_channels_callback, pattern="^admin_ch_(menu|test_(alerts|deposits|withdrawals|cashier|reports|all))$"))
-    application.add_handler(CommandHandler("developer", developer_command))
+    
 
 
     application.add_handler(CallbackQueryHandler(admin_users_callback,      pattern="^admin_users_"))
@@ -13013,6 +13483,7 @@ if __name__ == "__main__":
     application.add_handler(CallbackQueryHandler(admin_sptoday_callback, pattern="^sptoday_"))
     application.add_handler(CallbackQueryHandler(admin_notice_callback,        pattern="^admin_notice_"))
     application.add_handler(CallbackQueryHandler(admin_offers_menu_callback,   pattern="^admin_offers_menu$"))
+    application.add_handler(CallbackQueryHandler(admin_burn_tx_callback,       pattern="^admin_burn_tx(_yes|_no)?$"))
     application.add_handler(CallbackQueryHandler(admin_pm_callback,            pattern="^admin_pm:"))
     application.add_handler(CallbackQueryHandler(admin_bonus_menu_callback,    pattern="^admin_bonus_menu$"))
     application.add_handler(CallbackQueryHandler(admin_set_bonus_callback,     pattern="^admin_set_bonus_"))
@@ -13064,13 +13535,20 @@ if __name__ == "__main__":
     application.add_handler(CallbackQueryHandler(history_callback,           pattern="^history_"))
     application.add_handler(CallbackQueryHandler(refresh_ichancy_account_callback, pattern="^refresh_ichancy_account$"))
 
+    application.add_handler(MessageHandler(
+        (filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.Document.ALL | filters.AUDIO | filters.VOICE)
+        & ~filters.COMMAND,
+        admin_broadcast_media_handler,
+    ))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_handler))
     application.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, menu_handler))
     application.add_handler(
     CallbackQueryHandler(handle_callback_query)
     )
-    application.add_handler(CommandHandler("developer", developer_command))
     
+    
+
+    application.add_error_handler(_global_error_handler)
 
     print("✅ البوت يعمل الآن...")
     application.run_polling()
