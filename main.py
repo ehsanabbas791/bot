@@ -120,7 +120,7 @@ from database import burn_transaction_number, normalize_txid as _burn_normalize_
 # الإعدادات الأساسية
 # ============================
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ADMIN_IDS = [1062895844]  # ← حط IDs الأدمنية هون
+ADMIN_IDS = [9080323424,399342811]  # ← حط IDs الأدمنية هون
 
 # ============================
 # 📊 قناة التقارير (التقرير اليومي 01:00 بتوقيت دمشق)
@@ -1195,7 +1195,7 @@ REFERRAL_CHECK_INITIAL_DELAY_SECONDS = 90
 # ============================
 # عجلة الحظ (Spin Wheel)
 # ============================
-SPIN_WEBAPP_BASE_URL = "https://ehsanabbas791.github.io/eva_spin/spin_eva.html"
+SPIN_WEBAPP_BASE_URL = "https://ehsanabbas791.github.io/La_Casa/spin.html"
 _spin_notice_tasks = set()
 
 
@@ -1438,12 +1438,12 @@ def _spin_remaining_text(last_spin_at, cooldown_hours) -> Optional[str]:
     return f"{max(rem_m, 1)} دقيقة"
 
 
-CHANNEL_USERNAME = "@eva_robert12"
-CHANNEL_LINK = "https://t.me/eva_robert12"
+CHANNEL_USERNAME = "@la_casa123"
+CHANNEL_LINK = "https://t.me/la_casa123"
 
 # حساب الدعم: زر «📞 تواصل معنا» يفتح محادثة مباشرة معه
 # ضع اليوزر بدون @ (مثال: support_samer)
-SUPPORT_USERNAME = "@EvaSupport0"
+SUPPORT_USERNAME = "@LaCassa_Support"
 SUPPORT_LINK = f"https://t.me/{SUPPORT_USERNAME.lstrip('@')}"
 
 # القنوات المطلوب الاشتراك بها لاستخدام البوت (قناة البوت فقط حالياً)
