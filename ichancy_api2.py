@@ -143,7 +143,7 @@ def _make_request(endpoint: str, body: dict) -> dict | None:
         )
 
         # معالجة 403 Unauthorized
-        if response.status_code == 403 or (
+        if response.status_code in (401, 403) or (
             response.status_code == 201 and "unauthorized" in response.text.lower()
         ):
             print("⚠️ التوكن منتهي، إعادة المصادقة...")
@@ -159,7 +159,11 @@ def _make_request(endpoint: str, body: dict) -> dict | None:
                 timeout=15
             )
 
-        return response.json()
+        data = response.json()
+        # تشخيص: طباعة رد الموقع الخام إذا ما كان رد ناجح
+        if not isinstance(data, dict) or not data.get("status") or isinstance(data.get("result"), str):
+            print(f"⚠️ رد {endpoint} (HTTP {response.status_code}): {response.text[:500]}")
+        return data if isinstance(data, dict) else None
 
     except Exception as e:
         print(f"❌ خطأ في الطلب ({endpoint}): {e}")
@@ -186,8 +190,9 @@ def get_agent_wallets() -> dict | None:
     if not data:
         return None
 
-    if data.get("status") and data.get("result"):
-        return data["result"][0]  # أول محفظة (NSP)
+    result = data.get("result")
+    if data.get("status") and isinstance(result, list) and result and isinstance(result[0], dict):
+        return result[0]  # أول محفظة (NSP)
 
     print(f"❌ فشل جلب محفظة الأيجنت: {_extract_error(data)}")
     return None

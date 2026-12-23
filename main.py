@@ -865,6 +865,14 @@ def _cashier_balance():
     try:
         from ichancy_api2 import get_agent_wallets as _gaw
         _w = _gaw()
+        if isinstance(_w, str):
+            try:
+                _w = json.loads(_w)
+            except ValueError:
+                pass
+        if _w and not isinstance(_w, dict):
+            logging.getLogger("cashier_log").error("unexpected wallet response: %r", str(_w)[:500])
+            return None
         if _w and _w.get("balance") is not None:
             return float(_w.get("balance"))
     except Exception:
@@ -11871,10 +11879,13 @@ async def menu_handler(update, context):
 
         context.user_data["ichancy_step"] = None
 
-        await update.message.reply_text("⏳ جاري إنشاء حسابك في iChancy...", reply_markup=main_menu(user_id))
+        try:
+            await update.message.reply_text("⏳ جاري إنشاء حسابك في iChancy...", reply_markup=main_menu(user_id))
+        except TelegramError as e:
+            logging.getLogger("bot_errors").warning("status message failed: %s", e)
 
         password = generate_password()
-        success = register_player(ichancy_username, password)
+        success = await asyncio.to_thread(register_player, ichancy_username, password)
 
         if success:
             update_ichancy_account(user_id, ichancy_username, password)
